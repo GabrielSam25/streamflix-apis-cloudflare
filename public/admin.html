@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin · Últimos adicionados</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0d10; color: #e6e8eb; }
+  header { padding: 16px 20px; border-bottom: 1px solid #1f242b; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; background: #0f1216; position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; letter-spacing: .2px; }
+  header .stat { font-size: 12px; color: #98a2ad; }
+  header .stat b { color: #e6e8eb; }
+  .controls { display: flex; gap: 8px; align-items: center; margin-left: auto; flex-wrap: wrap; }
+  input, select, button { background: #161a20; color: #e6e8eb; border: 1px solid #262c35; border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 13px; }
+  input:focus, select:focus { outline: none; border-color: #3b82f6; }
+  button { cursor: pointer; }
+  button.primary { background: #2563eb; border-color: #2563eb; }
+  button.primary:hover { background: #1d4ed8; }
+  main { padding: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
+  .card { background: #11151a; border: 1px solid #1f242b; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s; }
+  .card:hover { border-color: #2f3742; }
+  .poster { aspect-ratio: 2/3; background: #0f1216 center/cover no-repeat; position: relative; }
+  .poster .badge { position: absolute; top: 8px; left: 8px; background: #000a; backdrop-filter: blur(4px); padding: 3px 8px; border-radius: 6px; font-size: 11px; }
+  .poster .variantes { position: absolute; top: 8px; right: 8px; background: #16a34a; color: #fff; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+  .info { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .title { font-size: 14px; font-weight: 600; line-height: 1.25; }
+  .meta { font-size: 12px; color: #98a2ad; display: flex; gap: 6px; flex-wrap: wrap; }
+  .meta .rating { color: #fbbf24; }
+  .fontes { font-size: 11px; color: #9ca3af; display: flex; gap: 4px; flex-wrap: wrap; }
+  .fontes span { background: #161a20; border: 1px solid #262c35; padding: 2px 6px; border-radius: 4px; }
+  .links { display: flex; gap: 8px; margin-top: 4px; }
+  .links a { font-size: 12px; color: #60a5fa; text-decoration: none; padding: 4px 8px; border: 1px solid #1f242b; border-radius: 6px; }
+  .links a:hover { background: #161a20; }
+  .date { font-size: 11px; color: #6b7280; }
+  .empty, .loading, .error { text-align: center; padding: 60px 20px; color: #98a2ad; font-size: 14px; }
+  .error { color: #fca5a5; }
+  .pagination { display: flex; gap: 8px; justify-content: center; margin-top: 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎬 Últimos adicionados pelo pipeline</h1>
+  <span class="stat" id="stat">carregando…</span>
+  <div class="controls">
+    <input id="q" type="search" placeholder="Buscar título…" />
+    <select id="type">
+      <option value="">Todos</option>
+      <option value="movie">Filmes</option>
+      <option value="series">Séries</option>
+    </select>
+    <button class="primary" id="reload">Atualizar</button>
+  </div>
+</header>
+<main>
+  <div id="grid" class="grid"></div>
+  <div id="state" class="loading">Carregando…</div>
+  <div class="pagination">
+    <button id="prev">← Anterior</button>
+    <button id="next">Próximo →</button>
+  </div>
+</main>
+
+<script>
+  const SECRET = new URLSearchParams(location.search).get('secret') || '';
+  const $ = (s) => document.querySelector(s);
+  const grid = $('#grid');
+  const stateEl = $('#state');
+  const statEl = $('#stat');
+
+  let limit = 60;
+  let offset = 0;
+  let total = 0;
+
+  function fmtDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return d.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+  }
+
+  function card(item) {
+    const el = document.createElement('div');
+    el.className = 'card';
+    const poster = item.poster_url
+      ? `background-image:url('${item.poster_url}')`
+      : 'background:#0f1216';
+    el.innerHTML = `
+      <div class="poster" style="${poster}">
+        <span class="badge">${item.media_type === 'movie' ? 'FILME' : 'SÉRIE'}</span>
+        <span class="variantes" title="Fontes disponíveis">${item.variantes} fonte${item.variantes === 1 ? '' : 's'}</span>
+      </div>
+      <div class="info">
+        <div class="title">${item.title || '—'}</div>
+        <div class="meta">
+          <span>${item.year || '—'}</span>
+          ${item.rating != null ? `<span class="rating">★ ${Number(item.rating).toFixed(1)}</span>` : ''}
+          <span>· ${item.genre || 'sem gênero'}</span>
+        </div>
+        <div class="fontes">
+          ${item.fontes.length ? item.fontes.map(f => `<span>${f}</span>`).join('') : '<span>sem fonte</span>'}
+        </div>
+        <div class="links">
+          <a href="${item.link_site}" target="_blank" rel="noopener">Buscar no site</a>
+          ${item.link_tmdb ? `<a href="${item.link_tmdb}" target="_blank" rel="noopener">TMDB</a>` : ''}
+        </div>
+        <div class="date">${fmtDate(item.inserido_em)}</div>
+      </div>
+    `;
+    return el;
+  }
+
+  async function load() {
+    stateEl.textContent = 'Carregando…';
+    stateEl.className = 'loading';
+    stateEl.style.display = 'block';
+    grid.innerHTML = '';
+
+    const params = new URLSearchParams({
+      secret: SECRET,
+      limit: String(limit),
+      offset: String(offset),
+    });
+    const q = $('#q').value.trim();
+    const type = $('#type').value;
+    if (q) params.set('q', q);
+    if (type) params.set('type', type);
+
+    try {
+      const r = await fetch(`/api/admin-recent?${params.toString()}`);
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+
+      total = data.total;
+      statEl.innerHTML = `<b>${data.total}</b> no total · <b>${data.itens.length}</b> nesta página · fila: ${data.pendentes_por_tipo.map(p => `${p.media_type}=${p.total}`).join(' · ') || '0'}`;
+
+      if (!data.itens.length) {
+        stateEl.textContent = 'Nenhum item encontrado com esses filtros.';
+        stateEl.className = 'empty';
+        return;
+      }
+
+      stateEl.style.display = 'none';
+      for (const item of data.itens) grid.appendChild(card(item));
+    } catch (e) {
+      stateEl.textContent = `Erro: ${e.message}. Se for 401, confira o ?secret= na URL.`;
+      stateEl.className = 'error';
+    }
+  }
+
+  $('#reload').addEventListener('click', () => { offset = 0; load(); });
+  $('#q').addEventListener('input', () => { clearTimeout(window._t); window._t = setTimeout(() => { offset = 0; load(); }, 300); });
+  $('#type').addEventListener('change', () => { offset = 0; load(); });
+  $('#prev').addEventListener('click', () => { if (offset > 0) { offset = Math.max(0, offset - limit); load(); } });
+  $('#next').addEventListener('click', () => { if (offset + limit < total) { offset += limit; load(); } });
+
+  load();
+</script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+# .dev.vars.example — copie para .dev.vars e preencha para desenvolvimento local.
+# NUNCA commite o .dev.vars nem cole valores reais aqui.
+# Em produção cada SEGREDO vai com:  npx wrangler secret put <NOME>
+# As VARS não-secretas podem ir no [vars] do wrangler.toml.
+#
+# Convenção: valores vazios = placeholder. O que tem default no código
+# funciona vazio (o default é usado); o que é obrigatório falha sem ele.
+
+# ── SEGREDOS (wrangler secret put) ──────────────────────────
+# Banco Neon (obrigatório para catalogo, sync-tmdb, process-pending, admin-*)
+DATABASE_URL=
+# Segredo do cron/admin (obrigatório para sync-tmdb, process-pending, admin-*)
+CRON_SECRET=
+# TMDB (obrigatório para sync-tmdb e process-pending)
+TMDB_API_KEY=
+# Backend do painel (extraction_sources)
+BACKEND_URL=
+BACKEND_KEY=
+# Relay de vídeo (proxy e extract)
+RELAY_URL=
+RELAY_KEY=
+# BrFlix (extract)
+BRFLIX_KEY_HEX=
+RESOLVER_KEY=
+# Upstash Redis (push-subscribe)
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
+# Contas Xtream / provedores com login (extract)
+DIONEY_EMAIL=
+DIONEY_PASSWORD=
+DIONEY_USER=
+DIONEY_PASS=
+X2K_HOST=
+X2K_USER=
+X2K_PASS=
+NIXPLAY_HOST=
+NIXPLAY_USER=
+NIXPLAY_PASS=
+HYPETV_HOST=
+HYPETV_USER=
+HYPETV_PASS=
+VEYRA_TOKEN=
+
+# ── VARS (podem ir no [vars] do wrangler.toml) ──────────────
+# URL pública deste Worker (usada pelo cron do process-pending).
+# Nas chamadas HTTP o roteador usa a origem do pedido; no cron usa esta var.
+FONTES_API_BASE=
+# Bases de provedores (todas têm default no código)
+BRFLIX_BASE=
+BRFLIX_RESOLVERS=
+BSCINE_BASE=
+CINELIVRE_BASE=
+CINEVEO_BASE=
+CINEVEO_REFERER=
+FENIX_BASE=
+FROST_BASE=
+NOVELASFLIX_BASE=
+PLENOFLU_BASE=
+SAIMO_BASE=
+VAQUECOL_REFERER=
+VETELA_BASE=
+VEYRA_BASE=
+# Prazos/timeouts do extract (todos têm default no código)
+PROVIDER_DEADLINE_MS=
+PROVIDER_DEADLINES=
+GLOBAL_DEADLINE_MS=
+EARLY_DEFAULT_MS=
+EARLY_SETTLE_MS=
+SHORT_CACHE_TTL_MS=
+DIRECT_MAX_MS=
+RELAY_MAX_MS=
+RELAY_TIMEOUT_MS=
+RELAY_DIRECT_TIMEOUT_MS=
+VAQUECOL_MAX_HASHES=
+VAQUECOL_MAX_REFS=
+# Lotes do process-pending (defaults: 4 itens, retry 24h)
+PENDING_BATCH_SIZE=
+PENDING_RETRY_HOURS=
+# Timeout por chamada ao extract dentro do process-pending (default 18000)
+FONTES_TIMEOUT_MS=
+# Base do proxy de mídia usado pelo extract (default: origem do pedido)
+PROXY_BASE_URL=

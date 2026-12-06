@@ -1,0 +1,29 @@
+# wrangler.toml — projeto testar no Cloudflare Workers
+name = "testar"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+# nodejs_compat: dá process.env, Buffer e node:crypto no Workers.
+# Sem ele, extract.js (Buffer) e push-subscribe.js (node:crypto) quebram.
+compatibility_flags = ["nodejs_compat"]
+
+# Arquivos estáticos: admin.html e sw.js (public/). O Worker só recebe
+# o que não for um asset (rotas /api/* e /). O `binding` é necessário para
+# o Worker buscar assets por conta própria (env.ASSETS.fetch) — usado
+# pela rota /api/sw.js, que é um alias do asset /sw.js.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# Vars NÃO-secretas. Segredos vão com `wrangler secret put` (ver README).
+[vars]
+# URL pública deste Worker — usada pelo process-pending (cron) para chamar
+# o /api/extract do próprio Worker. TROQUE pelo seu endereço real depois
+# do primeiro deploy (ex.: https://testar.seu-subdominio.workers.dev).
+# Nas chamadas HTTP normais o roteador já usa a origem do pedido, então
+# essa var só é essencial para o cron agendado.
+FONTES_API_BASE = "https://testar.seu-subdominio.workers.dev"
+
+# Cron: sync-tmdb 03:00 todo dia; process-pending a cada 15 minutos.
+# Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
+[triggers]
+crons = ["0 3 * * *", "*/15 * * * *"]
