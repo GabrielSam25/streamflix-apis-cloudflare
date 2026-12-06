@@ -215,17 +215,6 @@
   .status-running { background: #1e3a8a; color: #bfdbfe; }
   .status-other { background: var(--surface); color: var(--muted); }
 
-  /* ============ Chaves de acesso ============ */
-  .combo-big { font-size: 20px; font-weight: 700; }
-  .code-box {
-    width: 100%; background: var(--surface-2); border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm); padding: 10px 12px; font-size: 12px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
-    resize: vertical; box-sizing: border-box;
-  }
-  .key-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
-  .key-row .k-id { font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--faint); word-break: break-all; }
-
   @media (max-width: 640px) {
     .topbar-inner { gap: 8px; }
     .secret-badge { margin-left: 0; }
@@ -239,7 +228,7 @@
   <div class="topbar-inner">
     <div>
       <h1>🎬 Painel Admin</h1>
-      <div class="subtitle">Catálogo · últimos adicionados, busca de fontes &amp; chaves de acesso</div>
+      <div class="subtitle">Catálogo · últimos adicionados &amp; busca de fontes</div>
     </div>
     <span class="secret-badge" id="secretBadge">Verificando acesso…</span>
   </div>
@@ -248,7 +237,6 @@
 <nav class="tabs" aria-label="Seções do painel">
   <button class="tab-btn" id="tabBtnRecent" data-tab="recent" aria-selected="true">Últimos adicionados</button>
   <button class="tab-btn" id="tabBtnSources" data-tab="sources" aria-selected="false">Buscar fontes</button>
-  <button class="tab-btn" id="tabBtnKeys" data-tab="keys" aria-selected="false">Chaves de acesso</button>
 </nav>
 
 <main>
@@ -361,81 +349,16 @@
     </div>
   </section>
 
-  <!-- ==================== ABA 3: CHAVES DE ACESSO ==================== -->
-  <section id="tab-keys" aria-labelledby="tabBtnKeys" hidden>
-    <div class="panel">
-      <h2>1 · Combinação da fachada</h2>
-      <p class="hint">A altura e o peso que liberam a página de login no site. Troca a cada 2 minutos — a anterior, a atual e a próxima sempre valem.</p>
-      <div class="form-grid">
-        <div class="field">
-          <label for="facadeSecret">ACCESS_SECRET <span class="help">o mesmo que está na Vercel</span></label>
-          <input id="facadeSecret" type="password" placeholder="64 caracteres hex" autocomplete="off">
-        </div>
-      </div>
-      <div class="controls" style="margin-top:12px">
-        <button class="btn primary" id="showCombo">Ver combinação</button>
-        <button class="btn" id="forgetSecret" type="button">Apagar segredo salvo</button>
-        <span class="hint" id="secretNote" style="margin:0">O segredo fica só no seu navegador (nunca vai para o servidor).</span>
-      </div>
-      <div id="comboBox" hidden style="margin-top:14px">
-        <div class="combo-big" id="comboCurrent">—</div>
-        <div class="hint" id="comboCountdown" style="margin-top:6px">—</div>
-        <div class="hint" id="comboNext" style="margin-top:2px">—</div>
-      </div>
-      <div id="comboState" class="state" hidden style="margin-top:12px"></div>
-    </div>
-
-    <div class="panel">
-      <h2>2 · Gerar chave de acesso</h2>
-      <p class="hint">Cada chave vale UM login só: o primeiro uso a consome. Gere, copie a chave para entregar a quem vai entrar e some o JSON abaixo no <code>ACCESS_KEYS</code> da Vercel — depois é só redeploy do site.</p>
-      <div class="form-grid">
-        <div class="field">
-          <label for="keyLabel">Para quem é a chave <span class="help">ex.: Ana</span></label>
-          <input id="keyLabel" placeholder="Nome da pessoa" autocomplete="off">
-        </div>
-      </div>
-      <div class="controls" style="margin-top:12px">
-        <button class="btn primary" id="genKey">Gerar chave</button>
-      </div>
-      <div id="keyResult" hidden style="margin-top:14px">
-        <div class="field">
-          <label>Chave — entregue a quem vai entrar (só aparece aqui, copie na hora)</label>
-          <div class="controls">
-            <input id="keyPlain" readonly style="flex:1 1 240px;font-family:ui-monospace,monospace">
-            <button class="btn small" id="copyKey" type="button">Copiar chave</button>
-          </div>
-        </div>
-        <div class="field" style="margin-top:12px">
-          <label>Trecho JSON para ACCESS_KEYS</label>
-          <textarea id="keyJson" readonly rows="3" class="code-box"></textarea>
-          <div class="controls" style="margin-top:8px">
-            <button class="btn small" id="copyKeyJson" type="button">Copiar JSON</button>
-          </div>
-        </div>
-      </div>
-      <div id="keyState" class="state" hidden style="margin-top:12px"></div>
-    </div>
-
-    <div class="panel">
-      <h2>3 · Chaves geradas aqui</h2>
-      <p class="hint">Só o registro (id, nome e hash) fica salvo neste navegador — a chave em si só aparece na hora de gerar. Para derrubar a sessão de uma chave: <code>node scripts/revogar.mjs --key-id &lt;id&gt;</code> e remova o registro dela do <code>ACCESS_KEYS</code> (redeploy).</p>
-      <div id="keysList" class="results-list"></div>
-      <div id="keysEmpty" class="hint">Nenhuma chave gerada neste navegador ainda.</div>
-    </div>
-  </section>
 </main>
 
 <script>
 'use strict';
 /* ================================================================
-   Painel Admin — catálogo + busca de fontes + chaves de acesso
+   Painel Admin — catálogo + busca de fontes
    - O secret vem só de ?secret= na URL e nunca é exibido na tela.
    - /api/admin-recent e /api/admin-enqueue usam o secret; /api/catalogo e /api/extract não.
    - "Enfileirar no catálogo" grava o título em tmdb_pending; o process-pending
      (até 4 por ciclo) só o põe no catálogo se o /api/extract achar fonte.
-   - Aba "Chaves de acesso": tudo é calculado no navegador (Web Crypto);
-     o ACCESS_SECRET fica só no localStorage e o JSON gerado vai para o
-     ACCESS_KEYS da Vercel + redeploy — o painel não escreve na Vercel.
    - Todo dado vindo da API é escapado antes de ir para o HTML.
    ================================================================ */
 const SECRET = new URLSearchParams(location.search).get('secret') || '';
@@ -479,8 +402,6 @@ function switchTab(name) {
   $$('.tab-btn').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)));
   $('#tab-recent').hidden = name !== 'recent';
   $('#tab-sources').hidden = name !== 'sources';
-  $('#tab-keys').hidden = name !== 'keys';
-  if (name === 'keys') renderStoredKeys();
 }
 $$('.tab-btn').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
@@ -964,163 +885,6 @@ async function enqueueSelected() {
 $('#enqueueBtn').addEventListener('click', enqueueSelected);
 $('#fetchSources').addEventListener('click', fetchSources);
 
-/* ---------- ABA 3 — Chaves de acesso (tudo no navegador) ----------
-   Nada sai daqui: a chave e a combinação são calculadas no navegador
-   com Web Crypto (mesma lógica de scripts/gerar-chave.mjs e
-   scripts/combinacao.mjs). O ACCESS_SECRET fica só no localStorage
-   deste navegador. O JSON gerado precisa ir para o ACCESS_KEYS da
-   Vercel + redeploy do site — o painel não escreve na Vercel. */
-const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const COMBO_WINDOW_MS = 120_000;
-const LS_SECRET = 'sfx_facade_secret';
-const LS_KEYS = 'sfx_generated_keys';
-let comboTimer = null;
-
-function bytesToHex(bytes) {
-  return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-async function sha256HexStr(str) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-  return bytesToHex(new Uint8Array(digest));
-}
-async function hmacSha256Bytes(secret, message) {
-  const key = await crypto.subtle.importKey(
-    'raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
-  );
-  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
-  return new Uint8Array(sig);
-}
-function randomAccessKey() {
-  const bytes = new Uint8Array(12);
-  crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < 12; i++) out += KEY_ALPHABET[bytes[i] % KEY_ALPHABET.length];
-  return `SFX-${out.slice(0, 4)}-${out.slice(4, 8)}-${out.slice(8, 12)}`;
-}
-async function comboFor(secret, date) {
-  const counter = Math.floor(date.getTime() / COMBO_WINDOW_MS);
-  const mac = await hmacSha256Bytes(secret, `fachada:${counter}`);
-  return {
-    altura: 150 + (mac[0] % 46),
-    peso: 50 + (mac[1] % 71),
-    expiraEmMs: (counter + 1) * COMBO_WINDOW_MS - date.getTime(),
-  };
-}
-function loadStoredKeys() {
-  try { return JSON.parse(localStorage.getItem(LS_KEYS) || '[]'); } catch (_) { return []; }
-}
-function saveStoredKeys(list) {
-  try { localStorage.setItem(LS_KEYS, JSON.stringify(list)); } catch (_) { /* armazenamento indisponível */ }
-}
-function renderStoredKeys() {
-  const list = loadStoredKeys();
-  const wrap = $('#keysList');
-  const empty = $('#keysEmpty');
-  if (!wrap) return;
-  empty.hidden = list.length > 0;
-  wrap.innerHTML = list.map((k) => `
-    <div class="result-item" style="cursor:default">
-      <div style="flex:1;min-width:0">
-        <div class="r-title">${esc(k.label || '(sem nome)')}</div>
-        <div class="r-meta">criada em ${esc(fmtDate(k.created) || '—')}</div>
-        <div class="k-id">${esc(k.id)} · ${esc((k.hash || '').slice(0, 16))}…</div>
-      </div>
-      <button type="button" class="btn small" data-copy-record='${escAttr(JSON.stringify(k.record))}'>Copiar JSON</button>
-    </div>
-  `).join('');
-  wrap.querySelectorAll('[data-copy-record]').forEach((b) => {
-    b.addEventListener('click', () => copyText(b.dataset.copyRecord, b));
-  });
-}
-async function refreshCombo() {
-  const secret = ($('#facadeSecret').value || '').trim();
-  const box = $('#comboBox');
-  const state = $('#comboState');
-  if (!secret) {
-    showState(state, 'Cole o ACCESS_SECRET acima para ver a combinação.', 'error');
-    box.hidden = true;
-    return;
-  }
-  try { localStorage.setItem(LS_SECRET, secret); } catch (_) { /* sem armazenamento */ }
-  try {
-    const now = new Date();
-    const atual = await comboFor(secret, now);
-    const proxima = await comboFor(secret, new Date(now.getTime() + COMBO_WINDOW_MS));
-    $('#comboCurrent').textContent = `Atual: ${atual.altura} cm · ${atual.peso} kg`;
-    $('#comboNext').textContent = `Próxima: ${proxima.altura} cm · ${proxima.peso} kg`;
-    const tick = () => {
-      const left = Math.max(0, Math.ceil((comboFor._lastExp || 0) / 1000));
-      $('#comboCountdown').textContent = left > 0 ? `Troca em ~${left}s — a anterior, a atual e a próxima valem.` : 'Calculando…';
-    };
-    comboFor._lastExp = atual.expiraEmMs;
-    tick();
-    if (comboTimer) clearInterval(comboTimer);
-    comboTimer = setInterval(async () => {
-      const s = ($('#facadeSecret').value || '').trim();
-      if (!s || $('#tab-keys').hidden) { clearInterval(comboTimer); comboTimer = null; return; }
-      const n = new Date();
-      const a = await comboFor(s, n);
-      const p = await comboFor(s, new Date(n.getTime() + COMBO_WINDOW_MS));
-      $('#comboCurrent').textContent = `Atual: ${a.altura} cm · ${a.peso} kg`;
-      $('#comboNext').textContent = `Próxima: ${p.altura} cm · ${p.peso} kg`;
-      comboFor._lastExp = a.expiraEmMs;
-      tick();
-    }, 1000);
-    showState(state, '');
-    box.hidden = false;
-  } catch (e) {
-    showState(state, `Erro ao calcular: ${e.message}`, 'error');
-    box.hidden = true;
-  }
-}
-async function generateAccessKey() {
-  const label = ($('#keyLabel').value || '').trim();
-  const result = $('#keyResult');
-  const state = $('#keyState');
-  if (!label) {
-    showState(state, 'Informe para quem é a chave.', 'error');
-    result.hidden = true;
-    return;
-  }
-  try {
-    const key = randomAccessKey();
-    const hash = await sha256HexStr(key);
-    const id = `key-${Date.now().toString(36)}`;
-    const record = { id, hash, label };
-    $('#keyPlain').value = key;
-    $('#keyJson').value = JSON.stringify(record);
-    showState(state, '');
-    result.hidden = false;
-    const list = loadStoredKeys();
-    list.unshift({ id, label, hash, created: new Date().toISOString(), record });
-    saveStoredKeys(list.slice(0, 50));
-    renderStoredKeys();
-    $('#keyLabel').value = '';
-  } catch (e) {
-    showState(state, `Erro ao gerar: ${e.message}`, 'error');
-    result.hidden = true;
-  }
-}
-(function initKeysTab() {
-  try {
-    const saved = localStorage.getItem(LS_SECRET);
-    if (saved) $('#facadeSecret').value = saved;
-  } catch (_) { /* sem armazenamento */ }
-  $('#showCombo').addEventListener('click', refreshCombo);
-  $('#facadeSecret').addEventListener('keydown', (e) => { if (e.key === 'Enter') refreshCombo(); });
-  $('#forgetSecret').addEventListener('click', () => {
-    try { localStorage.removeItem(LS_SECRET); } catch (_) { /* sem armazenamento */ }
-    $('#facadeSecret').value = '';
-    $('#comboBox').hidden = true;
-    if (comboTimer) { clearInterval(comboTimer); comboTimer = null; }
-    showState($('#comboState'), 'Segredo apagado deste navegador.');
-  });
-  $('#genKey').addEventListener('click', generateAccessKey);
-  $('#keyLabel').addEventListener('keydown', (e) => { if (e.key === 'Enter') generateAccessKey(); });
-  $('#copyKey').addEventListener('click', (e) => copyText($('#keyPlain').value, e.currentTarget));
-  $('#copyKeyJson').addEventListener('click', (e) => copyText($('#keyJson').value, e.currentTarget));
-  renderStoredKeys();
-})();
 </script>
 </body>
 </html>
