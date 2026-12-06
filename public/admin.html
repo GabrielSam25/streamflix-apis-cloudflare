@@ -3,159 +3,1124 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Admin · Últimos adicionados</title>
+<title>Admin · Painel do catálogo</title>
 <style>
-  :root { color-scheme: dark; }
+  /* ============ Variáveis / base ============ */
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d10;
+    --bg-soft: #0f1216;
+    --surface: #11151a;
+    --surface-2: #161a20;
+    --border: #1f242b;
+    --border-strong: #2f3742;
+    --text: #e6e8eb;
+    --muted: #98a2ad;
+    --faint: #6b7280;
+    --accent: #3b82f6;
+    --accent-strong: #2563eb;
+    --accent-hover: #1d4ed8;
+    --green: #16a34a;
+    --green-soft: #14532d;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --red-soft: #450a0a;
+    --radius: 12px;
+    --radius-sm: 8px;
+    --shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0d10; color: #e6e8eb; }
-  header { padding: 16px 20px; border-bottom: 1px solid #1f242b; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; background: #0f1216; position: sticky; top: 0; z-index: 5; }
-  header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; letter-spacing: .2px; }
-  header .stat { font-size: 12px; color: #98a2ad; }
-  header .stat b { color: #e6e8eb; }
-  .controls { display: flex; gap: 8px; align-items: center; margin-left: auto; flex-wrap: wrap; }
-  input, select, button { background: #161a20; color: #e6e8eb; border: 1px solid #262c35; border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 13px; }
-  input:focus, select:focus { outline: none; border-color: #3b82f6; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  a { color: #60a5fa; }
+  button, input, select { font: inherit; color: var(--text); }
   button { cursor: pointer; }
-  button.primary { background: #2563eb; border-color: #2563eb; }
-  button.primary:hover { background: #1d4ed8; }
-  main { padding: 20px; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ============ Cabeçalho ============ */
+  .topbar {
+    position: sticky; top: 0; z-index: 10;
+    background: var(--bg-soft);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 20px;
+  }
+  .topbar-inner { max-width: 1240px; margin: 0 auto; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .topbar h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: .2px; }
+  .topbar .subtitle { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .secret-badge {
+    margin-left: auto; font-size: 12px; padding: 5px 10px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .secret-badge.ok { color: #86efac; border-color: var(--green-soft); background: #052e16; }
+  .secret-badge.missing { color: var(--amber); border-color: #713f12; background: #2b1d05; }
+
+  /* ============ Abas ============ */
+  .tabs { max-width: 1240px; margin: 0 auto; padding: 16px 20px 0; display: flex; gap: 8px; }
+  .tab-btn {
+    background: transparent; border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 9px 16px; font-size: 13px; font-weight: 600; color: var(--muted);
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .tab-btn[aria-selected="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+
+  main { max-width: 1240px; margin: 0 auto; padding: 16px 20px 40px; }
+  section[hidden] { display: none; }
+
+  /* ============ Cards de estatísticas ============ */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .stat-card .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+  .stat-card .value { font-size: 26px; font-weight: 700; line-height: 1.2; margin-top: 4px; }
+  .stat-card .sub { font-size: 12px; color: var(--faint); margin-top: 2px; }
+
+  /* ============ Controles / formulários ============ */
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; margin-bottom: 16px;
+  }
+  .panel h2 { font-size: 15px; margin: 0 0 4px; }
+  .panel .hint { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .controls input, .controls select, .field input, .field select {
+    background: var(--surface-2); border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); padding: 9px 11px; font-size: 13px; min-width: 0;
+  }
+  .controls input:focus, .controls select:focus, .field input:focus, .field select:focus {
+    outline: none; border-color: var(--accent);
+  }
+  .controls input[type="search"] { flex: 1 1 220px; }
+  .btn {
+    background: var(--surface-2); border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); padding: 9px 14px; font-size: 13px; font-weight: 600;
+  }
+  .btn:hover { border-color: #4b5563; }
+  .btn.primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.ghost { background: transparent; }
+  .btn.small { padding: 5px 10px; font-size: 12px; }
+
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+  .field .help { font-size: 11px; color: var(--faint); font-weight: 400; }
+  .divider { display: flex; align-items: center; gap: 12px; margin: 16px 0; color: var(--faint); font-size: 12px; }
+  .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+  /* ============ Grade de itens recentes ============ */
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
-  .card { background: #11151a; border: 1px solid #1f242b; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s; }
-  .card:hover { border-color: #2f3742; }
-  .poster { aspect-ratio: 2/3; background: #0f1216 center/cover no-repeat; position: relative; }
-  .poster .badge { position: absolute; top: 8px; left: 8px; background: #000a; backdrop-filter: blur(4px); padding: 3px 8px; border-radius: 6px; font-size: 11px; }
-  .poster .variantes { position: absolute; top: 8px; right: 8px; background: #16a34a; color: #fff; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s, transform .15s;
+  }
+  .card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+  .poster { aspect-ratio: 2/3; background: var(--bg-soft) center/cover no-repeat; position: relative; }
+  .poster .badge {
+    position: absolute; top: 8px; left: 8px; background: rgba(0, 0, 0, .65);
+    backdrop-filter: blur(4px); padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700;
+  }
+  .poster .badge.series { background: #7c3aed; color: #fff; }
+  .poster .count {
+    position: absolute; top: 8px; right: 8px; background: var(--green); color: #fff;
+    padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700;
+  }
   .info { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
   .title { font-size: 14px; font-weight: 600; line-height: 1.25; }
-  .meta { font-size: 12px; color: #98a2ad; display: flex; gap: 6px; flex-wrap: wrap; }
-  .meta .rating { color: #fbbf24; }
-  .fontes { font-size: 11px; color: #9ca3af; display: flex; gap: 4px; flex-wrap: wrap; }
-  .fontes span { background: #161a20; border: 1px solid #262c35; padding: 2px 6px; border-radius: 4px; }
-  .links { display: flex; gap: 8px; margin-top: 4px; }
-  .links a { font-size: 12px; color: #60a5fa; text-decoration: none; padding: 4px 8px; border: 1px solid #1f242b; border-radius: 6px; }
-  .links a:hover { background: #161a20; }
-  .date { font-size: 11px; color: #6b7280; }
-  .empty, .loading, .error { text-align: center; padding: 60px 20px; color: #98a2ad; font-size: 14px; }
-  .error { color: #fca5a5; }
-  .pagination { display: flex; gap: 8px; justify-content: center; margin-top: 24px; }
+  .meta { font-size: 12px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
+  .meta .rating { color: var(--amber); }
+  .chips { font-size: 11px; color: #9ca3af; display: flex; gap: 4px; flex-wrap: wrap; }
+  .chips span { background: var(--surface-2); border: 1px solid var(--border); padding: 2px 6px; border-radius: 4px; }
+  .links { display: flex; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  .links a {
+    font-size: 12px; color: #60a5fa; text-decoration: none;
+    padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px;
+  }
+  .links a:hover { background: var(--surface-2); }
+  .date { font-size: 11px; color: var(--faint); }
+
+  /* ============ Estados / paginação ============ */
+  .state { text-align: center; padding: 48px 20px; color: var(--muted); font-size: 14px; border: 1px dashed var(--border); border-radius: var(--radius); margin: 8px 0; }
+  .state.error { color: var(--red); border-color: var(--red-soft); background: #1a0b0b; }
+  .state:empty { display: none; }
+  .pagination { display: flex; gap: 10px; justify-content: center; align-items: center; margin-top: 24px; }
+  .pagination .page-info { font-size: 13px; color: var(--muted); }
+
+  /* ============ Busca de fontes: resultados do catálogo ============ */
+  .results-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  .result-item {
+    display: flex; gap: 12px; align-items: center; text-align: left; width: 100%;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+  .result-item:hover { border-color: var(--accent); }
+  .result-item[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .result-item img { width: 44px; height: 66px; object-fit: cover; border-radius: 6px; background: var(--bg-soft); flex: none; }
+  .result-item .r-title { font-size: 14px; font-weight: 600; }
+  .result-item .r-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .result-item .r-id { font-size: 11px; color: var(--faint); margin-top: 2px; }
+
+  .selected-card {
+    display: flex; gap: 14px; align-items: flex-start; background: var(--surface-2);
+    border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 14px; margin-top: 12px;
+  }
+  .selected-card img { width: 64px; height: 96px; object-fit: cover; border-radius: 8px; background: var(--bg-soft); flex: none; }
+  .selected-card .s-title { font-size: 16px; font-weight: 700; }
+  .selected-card .s-meta { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .selected-card .s-ids { font-size: 12px; color: var(--faint); margin-top: 4px; word-break: break-all; }
+
+  .providers { display: flex; gap: 8px; flex-wrap: wrap; }
+  .provider-check {
+    display: inline-flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted);
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 6px 10px;
+  }
+  .provider-check input { accent-color: var(--accent); }
+  .provider-check small { color: var(--faint); }
+
+  /* ============ Fontes encontradas ============ */
+  .summary-line { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 4px 0 12px; font-size: 13px; }
+  .pill { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: #86efac; border-color: var(--green-soft); background: #052e16; }
+  .pill.warn { color: var(--amber); border-color: #713f12; background: #2b1d05; }
+  .source-list { display: flex; flex-direction: column; gap: 10px; }
+  .source {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 12px 14px; display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start;
+  }
+  .source .s-main { flex: 1 1 260px; min-width: 0; }
+  .source .s-name { font-size: 14px; font-weight: 600; word-break: break-word; }
+  .source .s-sub { font-size: 12px; color: var(--muted); margin-top: 3px; word-break: break-all; }
+  .source .s-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge-q { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: #1e3a8a; color: #bfdbfe; }
+  .badge-dub { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: var(--green-soft); color: #bbf7d0; }
+  .badge-leg { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: #3b0764; color: #e9d5ff; }
+  .badge-kind { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: var(--surface); border: 1px solid var(--border-strong); color: var(--muted); }
+
+  /* ============ Diagnóstico ============ */
+  .diag { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  .diag th, .diag td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .diag th { color: var(--muted); font-weight: 600; }
+  .status-chip { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+  .status-ok { background: var(--green-soft); color: #bbf7d0; }
+  .status-deadline { background: #713f12; color: #fde68a; }
+  .status-error { background: var(--red-soft); color: #fecaca; }
+  .status-running { background: #1e3a8a; color: #bfdbfe; }
+  .status-other { background: var(--surface); color: var(--muted); }
+
+  /* ============ Chaves de acesso ============ */
+  .combo-big { font-size: 20px; font-weight: 700; }
+  .code-box {
+    width: 100%; background: var(--surface-2); border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); padding: 10px 12px; font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
+    resize: vertical; box-sizing: border-box;
+  }
+  .key-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .key-row .k-id { font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--faint); word-break: break-all; }
+
+  @media (max-width: 640px) {
+    .topbar-inner { gap: 8px; }
+    .secret-badge { margin-left: 0; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .selected-card { flex-direction: column; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>🎬 Últimos adicionados pelo pipeline</h1>
-  <span class="stat" id="stat">carregando…</span>
-  <div class="controls">
-    <input id="q" type="search" placeholder="Buscar título…" />
-    <select id="type">
-      <option value="">Todos</option>
-      <option value="movie">Filmes</option>
-      <option value="series">Séries</option>
-    </select>
-    <button class="primary" id="reload">Atualizar</button>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div>
+      <h1>🎬 Painel Admin</h1>
+      <div class="subtitle">Catálogo · últimos adicionados, busca de fontes &amp; chaves de acesso</div>
+    </div>
+    <span class="secret-badge" id="secretBadge">Verificando acesso…</span>
   </div>
 </header>
+
+<nav class="tabs" aria-label="Seções do painel">
+  <button class="tab-btn" id="tabBtnRecent" data-tab="recent" aria-selected="true">Últimos adicionados</button>
+  <button class="tab-btn" id="tabBtnSources" data-tab="sources" aria-selected="false">Buscar fontes</button>
+  <button class="tab-btn" id="tabBtnKeys" data-tab="keys" aria-selected="false">Chaves de acesso</button>
+</nav>
+
 <main>
-  <div id="grid" class="grid"></div>
-  <div id="state" class="loading">Carregando…</div>
-  <div class="pagination">
-    <button id="prev">← Anterior</button>
-    <button id="next">Próximo →</button>
-  </div>
+  <!-- ==================== ABA 1: ÚLTIMOS ADICIONADOS ==================== -->
+  <section id="tab-recent" aria-labelledby="tabBtnRecent">
+    <div class="stats" id="stats" aria-live="polite">
+      <div class="stat-card"><div class="label">Total no catálogo</div><div class="value" id="statTotal">—</div><div class="sub">itens sincronizados</div></div>
+      <div class="stat-card"><div class="label">Nesta página</div><div class="value" id="statPage">—</div><div class="sub" id="statPageSub">—</div></div>
+      <div class="stat-card"><div class="label">Fila · filmes</div><div class="value" id="statQueueMovie">—</div><div class="sub">pendentes no pipeline</div></div>
+      <div class="stat-card"><div class="label">Fila · séries</div><div class="value" id="statQueueSeries">—</div><div class="sub">pendentes no pipeline</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="controls">
+        <input id="q" type="search" placeholder="Buscar título…" aria-label="Buscar título" autocomplete="off">
+        <select id="type" aria-label="Filtrar por tipo">
+          <option value="">Todos os tipos</option>
+          <option value="movie">Filmes</option>
+          <option value="series">Séries</option>
+        </select>
+        <button class="btn primary" id="reload">Atualizar</button>
+      </div>
+    </div>
+
+    <div id="grid" class="grid"></div>
+    <div id="state" class="state">Carregando…</div>
+    <div class="pagination">
+      <button class="btn" id="prev">← Anterior</button>
+      <span class="page-info" id="pageInfo"></span>
+      <button class="btn" id="next">Próximo →</button>
+    </div>
+  </section>
+
+  <!-- ==================== ABA 2: BUSCAR FONTES ==================== -->
+  <section id="tab-sources" aria-labelledby="tabBtnSources" hidden>
+    <div class="panel">
+      <h2>1 · Encontrar o título</h2>
+      <p class="hint">Busque no catálogo ou informe os IDs diretamente — o catálogo e o extract não pedem <code>?secret=</code>.</p>
+      <div class="controls">
+        <input id="srcQ" type="search" placeholder="Título do filme ou série…" aria-label="Título para buscar no catálogo" autocomplete="off" style="flex:1 1 240px">
+        <select id="srcType" aria-label="Tipo">
+          <option value="">Filme ou série</option>
+          <option value="movie">Filme</option>
+          <option value="series">Série</option>
+        </select>
+        <button class="btn primary" id="srcSearch">Buscar no catálogo</button>
+      </div>
+      <div id="srcResults" class="results-list" aria-live="polite"></div>
+      <div id="srcState" class="state" hidden></div>
+
+      <div class="divider">ou informe os IDs diretamente</div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="manualTmdb">TMDB ID <span class="help">ex.: 693134</span></label>
+          <input id="manualTmdb" inputmode="numeric" placeholder="693134" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="manualImdb">IMDb ID <span class="help">ex.: tt15398776</span></label>
+          <input id="manualImdb" placeholder="tt…" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="manualTitle">Título <span class="help">opcional — ajuda a API a resolver</span></label>
+          <input id="manualTitle" placeholder="Título (opcional)" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="manualYear">Ano <span class="help">opcional</span></label>
+          <input id="manualYear" inputmode="numeric" placeholder="2024" autocomplete="off">
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" id="selectedPanel" hidden>
+      <h2>2 · Item selecionado</h2>
+      <div class="selected-card" id="selectedCard"></div>
+      <div class="form-grid" id="episodeFields" style="margin-top:12px" hidden>
+        <div class="field">
+          <label for="season">Temporada</label>
+          <input id="season" type="number" min="1" value="1">
+        </div>
+        <div class="field">
+          <label for="episode">Episódio</label>
+          <input id="episode" type="number" min="1" value="1">
+        </div>
+      </div>
+      <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="btn primary" id="enqueueBtn" type="button">Enfileirar no catálogo</button>
+        <span class="hint" id="enqueueHint" style="margin:0">Enfileira este título para o process-pending testar as fontes.</span>
+      </div>
+      <div id="enqueueState" class="state" hidden style="margin-top:12px"></div>
+      <p class="hint" style="margin-top:10px">Fluxo: enfileirar → process-pending (até 4 por ciclo) → só entra no catálogo se o /api/extract achar pelo menos 1 fonte válida. Sem fonte, fica na fila e tenta de novo depois de 24h.</p>
+    </div>
+
+    <div class="panel">
+      <h2>3 · Provedores <span class="help" style="font-weight:400;color:var(--muted)">(opcional)</span></h2>
+      <p class="hint">Sem marcar nada, a API consulta todos. Marque grupos para restringir a busca.</p>
+      <div class="providers" id="providerChecks" role="group" aria-label="Grupos de provedores"></div>
+    </div>
+
+    <div class="panel">
+      <h2>4 · Buscar fontes</h2>
+      <p class="hint">A API pode levar alguns segundos — cada provedor tem seu próprio prazo.</p>
+      <button class="btn primary" id="fetchSources" disabled>Buscar fontes</button>
+      <div id="extractState" class="state" hidden style="margin-top:12px"></div>
+      <div id="extractResult" hidden>
+        <div class="summary-line" id="extractSummary"></div>
+        <div class="source-list" id="sourceList"></div>
+        <h2 style="margin-top:20px">Diagnóstico por provedor</h2>
+        <div id="diagWrap" style="overflow-x:auto"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== ABA 3: CHAVES DE ACESSO ==================== -->
+  <section id="tab-keys" aria-labelledby="tabBtnKeys" hidden>
+    <div class="panel">
+      <h2>1 · Combinação da fachada</h2>
+      <p class="hint">A altura e o peso que liberam a página de login no site. Troca a cada 2 minutos — a anterior, a atual e a próxima sempre valem.</p>
+      <div class="form-grid">
+        <div class="field">
+          <label for="facadeSecret">ACCESS_SECRET <span class="help">o mesmo que está na Vercel</span></label>
+          <input id="facadeSecret" type="password" placeholder="64 caracteres hex" autocomplete="off">
+        </div>
+      </div>
+      <div class="controls" style="margin-top:12px">
+        <button class="btn primary" id="showCombo">Ver combinação</button>
+        <button class="btn" id="forgetSecret" type="button">Apagar segredo salvo</button>
+        <span class="hint" id="secretNote" style="margin:0">O segredo fica só no seu navegador (nunca vai para o servidor).</span>
+      </div>
+      <div id="comboBox" hidden style="margin-top:14px">
+        <div class="combo-big" id="comboCurrent">—</div>
+        <div class="hint" id="comboCountdown" style="margin-top:6px">—</div>
+        <div class="hint" id="comboNext" style="margin-top:2px">—</div>
+      </div>
+      <div id="comboState" class="state" hidden style="margin-top:12px"></div>
+    </div>
+
+    <div class="panel">
+      <h2>2 · Gerar chave de acesso</h2>
+      <p class="hint">Cada chave vale UM login só: o primeiro uso a consome. Gere, copie a chave para entregar a quem vai entrar e some o JSON abaixo no <code>ACCESS_KEYS</code> da Vercel — depois é só redeploy do site.</p>
+      <div class="form-grid">
+        <div class="field">
+          <label for="keyLabel">Para quem é a chave <span class="help">ex.: Ana</span></label>
+          <input id="keyLabel" placeholder="Nome da pessoa" autocomplete="off">
+        </div>
+      </div>
+      <div class="controls" style="margin-top:12px">
+        <button class="btn primary" id="genKey">Gerar chave</button>
+      </div>
+      <div id="keyResult" hidden style="margin-top:14px">
+        <div class="field">
+          <label>Chave — entregue a quem vai entrar (só aparece aqui, copie na hora)</label>
+          <div class="controls">
+            <input id="keyPlain" readonly style="flex:1 1 240px;font-family:ui-monospace,monospace">
+            <button class="btn small" id="copyKey" type="button">Copiar chave</button>
+          </div>
+        </div>
+        <div class="field" style="margin-top:12px">
+          <label>Trecho JSON para ACCESS_KEYS</label>
+          <textarea id="keyJson" readonly rows="3" class="code-box"></textarea>
+          <div class="controls" style="margin-top:8px">
+            <button class="btn small" id="copyKeyJson" type="button">Copiar JSON</button>
+          </div>
+        </div>
+      </div>
+      <div id="keyState" class="state" hidden style="margin-top:12px"></div>
+    </div>
+
+    <div class="panel">
+      <h2>3 · Chaves geradas aqui</h2>
+      <p class="hint">Só o registro (id, nome e hash) fica salvo neste navegador — a chave em si só aparece na hora de gerar. Para derrubar a sessão de uma chave: <code>node scripts/revogar.mjs --key-id &lt;id&gt;</code> e remova o registro dela do <code>ACCESS_KEYS</code> (redeploy).</p>
+      <div id="keysList" class="results-list"></div>
+      <div id="keysEmpty" class="hint">Nenhuma chave gerada neste navegador ainda.</div>
+    </div>
+  </section>
 </main>
 
 <script>
-  const SECRET = new URLSearchParams(location.search).get('secret') || '';
-  const $ = (s) => document.querySelector(s);
-  const grid = $('#grid');
-  const stateEl = $('#state');
-  const statEl = $('#stat');
+'use strict';
+/* ================================================================
+   Painel Admin — catálogo + busca de fontes + chaves de acesso
+   - O secret vem só de ?secret= na URL e nunca é exibido na tela.
+   - /api/admin-recent e /api/admin-enqueue usam o secret; /api/catalogo e /api/extract não.
+   - "Enfileirar no catálogo" grava o título em tmdb_pending; o process-pending
+     (até 4 por ciclo) só o põe no catálogo se o /api/extract achar fonte.
+   - Aba "Chaves de acesso": tudo é calculado no navegador (Web Crypto);
+     o ACCESS_SECRET fica só no localStorage e o JSON gerado vai para o
+     ACCESS_KEYS da Vercel + redeploy — o painel não escreve na Vercel.
+   - Todo dado vindo da API é escapado antes de ir para o HTML.
+   ================================================================ */
+const SECRET = new URLSearchParams(location.search).get('secret') || '';
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
 
-  let limit = 60;
-  let offset = 0;
-  let total = 0;
+/* ---------- Escape de HTML (nunca renderizar dado cru) ---------- */
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function escAttr(value) { return esc(value); }
+function safePosterUrl(url) {
+  const u = String(url || '').trim();
+  return /^https?:\/\//i.test(u) ? u : '';
+}
+function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+}
+function fmtMs(ms) {
+  if (ms == null) return '—';
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + ' s' : Math.round(ms) + ' ms';
+}
+async function fetchJson(url) {
+  const r = await fetch(url);
+  let data = null;
+  try { data = await r.json(); } catch (_) { /* corpo não-JSON */ }
+  return { ok: r.ok, status: r.status, data };
+}
+function showState(el, text, kind) {
+  el.hidden = !text;
+  el.textContent = text || '';
+  el.className = 'state' + (kind === 'error' ? ' error' : '');
+}
 
-  function fmtDate(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    return d.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+/* ---------- Abas ---------- */
+function switchTab(name) {
+  $$('.tab-btn').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)));
+  $('#tab-recent').hidden = name !== 'recent';
+  $('#tab-sources').hidden = name !== 'sources';
+  $('#tab-keys').hidden = name !== 'keys';
+  if (name === 'keys') renderStoredKeys();
+}
+$$('.tab-btn').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+/* ---------- Badge do secret (só indica se existe, nunca o valor) ---------- */
+(function initSecretBadge() {
+  const badge = $('#secretBadge');
+  if (SECRET) {
+    badge.textContent = 'Acesso admin configurado';
+    badge.classList.add('ok');
+  } else {
+    badge.textContent = 'Sem ?secret= na URL — a aba “Últimos adicionados” vai retornar 401';
+    badge.classList.add('missing');
   }
+})();
 
-  function card(item) {
-    const el = document.createElement('div');
-    el.className = 'card';
-    const poster = item.poster_url
-      ? `background-image:url('${item.poster_url}')`
-      : 'background:#0f1216';
-    el.innerHTML = `
-      <div class="poster" style="${poster}">
-        <span class="badge">${item.media_type === 'movie' ? 'FILME' : 'SÉRIE'}</span>
-        <span class="variantes" title="Fontes disponíveis">${item.variantes} fonte${item.variantes === 1 ? '' : 's'}</span>
+/* ================================================================
+   ABA 1 — Últimos adicionados
+   ================================================================ */
+const grid = $('#grid');
+const stateEl = $('#state');
+let limit = 60;
+let offset = 0;
+let total = 0;
+
+function queueCount(pendentes, type) {
+  const row = (pendentes || []).find((p) => p.media_type === type);
+  return row ? Number(row.total || 0) : 0;
+}
+
+function card(item) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  const poster = safePosterUrl(item.poster_url);
+  const posterStyle = poster ? `background-image:url('${escAttr(poster)}')` : 'background:#0f1216';
+  const isMovie = item.media_type === 'movie';
+  const fontes = Array.isArray(item.fontes) && item.fontes.length
+    ? item.fontes.map((f) => `<span>${esc(f)}</span>`).join('')
+    : '<span>sem fonte</span>';
+  el.innerHTML = `
+    <div class="poster" style="${posterStyle}">
+      <span class="badge${isMovie ? '' : ' series'}">${isMovie ? 'FILME' : 'SÉRIE'}</span>
+      <span class="count" title="Fontes disponíveis">${esc(item.variantes)} fonte${item.variantes === 1 ? '' : 's'}</span>
+    </div>
+    <div class="info">
+      <div class="title">${esc(item.title || '—')}</div>
+      <div class="meta">
+        <span>${esc(item.year || '—')}</span>
+        ${item.rating != null ? `<span class="rating">★ ${esc(Number(item.rating).toFixed(1))}</span>` : ''}
+        <span>· ${esc(item.genre || 'sem gênero')}</span>
       </div>
-      <div class="info">
-        <div class="title">${item.title || '—'}</div>
-        <div class="meta">
-          <span>${item.year || '—'}</span>
-          ${item.rating != null ? `<span class="rating">★ ${Number(item.rating).toFixed(1)}</span>` : ''}
-          <span>· ${item.genre || 'sem gênero'}</span>
+      <div class="chips">${fontes}</div>
+      <div class="links">
+        <a href="${escAttr(item.link_site || '#')}" target="_blank" rel="noopener">Buscar no site</a>
+        ${item.link_tmdb ? `<a href="${escAttr(item.link_tmdb)}" target="_blank" rel="noopener">TMDB</a>` : ''}
+      </div>
+      <div class="date">${esc(fmtDate(item.inserido_em))}</div>
+    </div>
+  `;
+  return el;
+}
+
+function updatePagination() {
+  const page = total ? Math.floor(offset / limit) + 1 : 0;
+  const pages = total ? Math.ceil(total / limit) : 0;
+  $('#pageInfo').textContent = total ? `Página ${page} de ${pages}` : '';
+  $('#prev').disabled = offset <= 0;
+  $('#next').disabled = offset + limit >= total;
+}
+
+async function loadRecent() {
+  showState(stateEl, 'Carregando…');
+  grid.innerHTML = '';
+  const params = new URLSearchParams({ secret: SECRET, limit: String(limit), offset: String(offset) });
+  const q = $('#q').value.trim();
+  const type = $('#type').value;
+  if (q) params.set('q', q);
+  if (type) params.set('type', type);
+
+  try {
+    const { ok, status, data } = await fetchJson(`/api/admin-recent?${params.toString()}`);
+    if (!ok || !data || !data.ok) {
+      const msg = (data && data.error) || `HTTP ${status}`;
+      throw new Error(msg + (status === 401 ? ' (HTTP 401) — confira o ?secret= na URL.' : ''));
+    }
+    total = Number(data.total || 0);
+    $('#statTotal').textContent = total.toLocaleString('pt-BR');
+    $('#statPage').textContent = String((data.itens || []).length);
+    $('#statPageSub').textContent = `de ${total.toLocaleString('pt-BR')} · limite ${data.limit || limit}`;
+    $('#statQueueMovie').textContent = String(queueCount(data.pendentes_por_tipo, 'movie'));
+    $('#statQueueSeries').textContent = String(queueCount(data.pendentes_por_tipo, 'series'));
+    updatePagination();
+
+    if (!data.itens || !data.itens.length) {
+      showState(stateEl, 'Nenhum item encontrado com esses filtros.');
+      return;
+    }
+    showState(stateEl, '');
+    for (const item of data.itens) grid.appendChild(card(item));
+  } catch (e) {
+    $('#statTotal').textContent = '—';
+    $('#statPage').textContent = '—';
+    $('#statPageSub').textContent = '—';
+    $('#statQueueMovie').textContent = '—';
+    $('#statQueueSeries').textContent = '—';
+    updatePagination();
+    showState(stateEl, `Erro: ${e.message}`, 'error');
+  }
+}
+
+$('#reload').addEventListener('click', () => { offset = 0; loadRecent(); });
+$('#q').addEventListener('input', () => {
+  clearTimeout(window._recentTimer);
+  window._recentTimer = setTimeout(() => { offset = 0; loadRecent(); }, 300);
+});
+$('#type').addEventListener('change', () => { offset = 0; loadRecent(); });
+$('#prev').addEventListener('click', () => { if (offset > 0) { offset = Math.max(0, offset - limit); loadRecent(); } });
+$('#next').addEventListener('click', () => { if (offset + limit < total) { offset += limit; loadRecent(); } });
+
+loadRecent();
+
+/* ================================================================
+   ABA 2 — Buscar fontes
+   Grupos de provedores da /api/extract (a–g).
+   ================================================================ */
+const GROUPS = {
+  a: ['saimo', 'watchplay', 'painel'],
+  b: ['redeflix', 'dioney'],
+  c: ['vaiquecol'],
+  d: ['cineveo', 'veyra'],
+  e: ['novelas', 'brflix'],
+  f: ['x2k', 'nixplay', 'hypetv'],
+  g: ['stremio'],
+};
+const GROUP_LABEL = { a: 'A · rápidos', b: 'B', c: 'C', d: 'D', e: 'E', f: 'F', g: 'G · stremio' };
+
+/* Estado da seleção: { title, year, media_type ('movie'|'series'), tmdb_id, imdb_id, poster_url, rating, genre } */
+let selected = null;
+let catalogResults = [];
+
+(function buildProviderChecks() {
+  const wrap = $('#providerChecks');
+  const all = document.createElement('label');
+  all.className = 'provider-check';
+  all.innerHTML = '<input type="checkbox" id="provAll" checked> <strong>Todos</strong>';
+  wrap.appendChild(all);
+  for (const [letter, providers] of Object.entries(GROUPS)) {
+    const label = document.createElement('label');
+    label.className = 'provider-check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'prov-group';
+    cb.value = letter;
+    cb.checked = true;
+    label.appendChild(cb);
+    const span = document.createElement('span');
+    span.innerHTML = `<strong>${esc(GROUP_LABEL[letter])}</strong> <small>${esc(providers.join(', '))}</small>`;
+    label.appendChild(span);
+    wrap.appendChild(label);
+  }
+  wrap.addEventListener('change', (e) => {
+    if (e.target.id === 'provAll') {
+      $$('.prov-group').forEach((c) => { c.checked = e.target.checked; });
+    } else if (e.target.classList.contains('prov-group')) {
+      const allChecked = $$('.prov-group').every((c) => c.checked);
+      $('#provAll').checked = allChecked;
+    }
+  });
+})();
+
+function selectedProvidersParam() {
+  const checked = $$('.prov-group').filter((c) => c.checked).map((c) => c.value);
+  if (!checked.length) return null; // nenhum marcado: deixa a API usar todos
+  if (checked.length === Object.keys(GROUPS).length) return null; // todos: sem filtro
+  return checked.join(',');
+}
+
+function isSeries(item) { return item && (item.media_type === 'series' || item.media_type === 'tv'); }
+
+function renderSelected() {
+  const panel = $('#selectedPanel');
+  const cardEl = $('#selectedCard');
+  if (!selected) {
+    panel.hidden = true; cardEl.innerHTML = '';
+    $('#fetchSources').disabled = true;
+    $('#enqueueBtn').disabled = true;
+    showState($('#enqueueState'), '');
+    return;
+  }
+  const poster = safePosterUrl(selected.poster_url);
+  const ids = [
+    selected.tmdb_id ? `TMDB ${selected.tmdb_id}` : '',
+    selected.imdb_id ? `IMDb ${selected.imdb_id}` : '',
+  ].filter(Boolean).join(' · ');
+  cardEl.innerHTML = `
+    ${poster ? `<img src="${escAttr(poster)}" alt="">` : ''}
+    <div>
+      <div class="s-title">${esc(selected.title || 'Sem título')}</div>
+      <div class="s-meta">${isSeries(selected) ? 'Série' : 'Filme'}${selected.year ? ` · ${esc(selected.year)}` : ''}${selected.rating != null ? ` · ★ ${esc(Number(selected.rating).toFixed(1))}` : ''}${selected.genre ? ` · ${esc(selected.genre)}` : ''}</div>
+      ${ids ? `<div class="s-ids">${esc(ids)}</div>` : ''}
+    </div>
+  `;
+  $('#episodeFields').hidden = !isSeries(selected);
+  $('#fetchSources').disabled = !(selected.tmdb_id || selected.imdb_id);
+  // Enfileirar exige TMDB ID: só o IMDb não basta (a fila é por tmdb_id).
+  const enqueueBtn = $('#enqueueBtn');
+  const enqueueHint = $('#enqueueHint');
+  const hasTmdb = !!selected.tmdb_id;
+  enqueueBtn.disabled = !hasTmdb;
+  enqueueHint.textContent = hasTmdb
+    ? 'Enfileira este título para o process-pending testar as fontes.'
+    : 'Informe o TMDB ID para enfileirar (só o IMDb não basta).';
+  panel.hidden = false;
+}
+
+function setSelected(item) {
+  selected = item ? {
+    title: item.title || '',
+    year: item.year || '',
+    media_type: item.media_type || $('#srcType').value || 'movie',
+    tmdb_id: item.tmdb_id || '',
+    imdb_id: item.imdb_id || '',
+    poster_url: item.poster_url || '',
+    rating: item.rating != null ? item.rating : null,
+    genre: item.genre || '',
+  } : null;
+  renderSelected();
+}
+
+/* ---------- 2a. Buscar no catálogo ---------- */
+function renderCatalogResults() {
+  const list = $('#srcResults');
+  list.innerHTML = '';
+  for (const item of catalogResults) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'result-item';
+    btn.setAttribute('aria-pressed', String(selected && selected.tmdb_id === item.tmdb_id && selected.title === item.title));
+    const poster = safePosterUrl(item.poster_url);
+    btn.innerHTML = `
+      ${poster ? `<img src="${escAttr(poster)}" alt="">` : ''}
+      <span>
+        <span class="r-title">${esc(item.title || '—')}</span>
+        <span class="r-meta" style="display:block">${item.media_type === 'movie' ? 'Filme' : 'Série'}${item.year ? ` · ${esc(item.year)}` : ''}${item.rating != null ? ` · ★ ${esc(Number(item.rating).toFixed(1))}` : ''}${item.variant_count ? ` · ${esc(item.variant_count)} variantes` : ''}</span>
+        <span class="r-id" style="display:block">${item.tmdb_id ? `TMDB ${esc(item.tmdb_id)}` : ''}${item.imdb_id ? ` · IMDb ${esc(item.imdb_id)}` : ''}</span>
+      </span>
+    `;
+    btn.addEventListener('click', () => { setSelected(item); renderCatalogResults(); });
+    list.appendChild(btn);
+  }
+}
+
+async function searchCatalog() {
+  const q = $('#srcQ').value.trim();
+  const type = $('#srcType').value;
+  const state = $('#srcState');
+  if (q.length < 2) { showState(state, 'Digite pelo menos 2 caracteres para buscar no catálogo.'); return; }
+  showState(state, 'Buscando no catálogo…');
+  $('#srcResults').innerHTML = '';
+  const params = new URLSearchParams({ q, limit: '8' });
+  if (type) params.set('type', type);
+  try {
+    const { ok, status, data } = await fetchJson(`/api/catalogo?${params.toString()}`);
+    if (!ok || !data || !data.ok) throw new Error((data && data.error) || `HTTP ${status}`);
+    catalogResults = Array.isArray(data.results) ? data.results : [];
+    if (!catalogResults.length) {
+      showState(state, 'Nada no catálogo com esse título. Tente informar o TMDB ID ou o IMDb ID abaixo.');
+      return;
+    }
+    showState(state, '');
+    renderCatalogResults();
+  } catch (e) {
+    catalogResults = [];
+    showState(state, `Erro ao consultar o catálogo: ${e.message}`, 'error');
+  }
+}
+$('#srcSearch').addEventListener('click', searchCatalog);
+$('#srcQ').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); searchCatalog(); } });
+
+/* ---------- 2b. IDs diretos ---------- */
+function syncManualSelection() {
+  const tmdb = $('#manualTmdb').value.trim();
+  const imdb = $('#manualImdb').value.trim();
+  const title = $('#manualTitle').value.trim();
+  const year = $('#manualYear').value.trim();
+  if (!tmdb && !imdb) {
+    if (selected && selected._manual) setSelected(null);
+    return;
+  }
+  const type = $('#srcType').value || 'movie';
+  setSelected({ title, year, media_type: type, tmdb_id: tmdb, imdb_id: imdb, poster_url: '', rating: null, genre: '' });
+  selected._manual = true;
+}
+['manualTmdb', 'manualImdb', 'manualTitle', 'manualYear'].forEach((id) => {
+  document.getElementById(id).addEventListener('input', syncManualSelection);
+});
+$('#srcType').addEventListener('change', () => { if (selected && selected._manual) syncManualSelection(); });
+
+/* ---------- 2d/2e/2f. Buscar fontes no /api/extract ---------- */
+function extractParams() {
+  const params = new URLSearchParams();
+  if (selected.tmdb_id) params.set('tmdb', String(selected.tmdb_id));
+  if (selected.imdb_id) params.set('imdb', String(selected.imdb_id).toLowerCase());
+  params.set('type', isSeries(selected) ? 'tv' : 'movie');
+  if (isSeries(selected)) {
+    params.set('season', String(Math.max(1, Number($('#season').value || 1) | 0)));
+    params.set('episode', String(Math.max(1, Number($('#episode').value || 1) | 0)));
+  }
+  if (selected.title) params.set('title', selected.title);
+  if (selected.year) params.set('year', String(selected.year));
+  const providers = selectedProvidersParam();
+  if (providers) params.set('providers', providers);
+  return params;
+}
+
+function copyText(text, btn) {
+  const done = () => {
+    const original = btn.textContent;
+    btn.textContent = 'Copiado!';
+    setTimeout(() => { btn.textContent = original; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else fallbackCopy(text, done);
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); } catch (_) { /* sem suporte */ }
+  document.body.removeChild(ta);
+}
+
+function audioBadge(s) {
+  if (s.dub) return '<span class="badge-dub">DUB</span>';
+  if (/LEG/i.test(String(s.name || ''))) return '<span class="badge-leg">LEG</span>';
+  return '';
+}
+
+function renderSources(data) {
+  const servers = Array.isArray(data.servers) ? data.servers : (Array.isArray(data.streams) ? data.streams : []);
+  const summary = $('#extractSummary');
+  const complete = data.complete === true;
+  const pillClass = complete ? 'pill ok' : 'pill warn';
+  const pillText = complete ? 'Resposta completa' : `Resposta parcial${data.early_reason ? ` (${data.early_reason})` : ''}`;
+  summary.innerHTML = `
+    <span class="pill">${esc(servers.length)} fonte${servers.length === 1 ? '' : 's'}</span>
+    <span class="pill">${esc(fmtMs(data.elapsed_ms))}</span>
+    <span class="${pillClass}">${esc(pillText)}</span>
+    ${data.partial ? '<span class="pill">Apenas alguns provedores</span>' : ''}
+    ${Array.isArray(data.pending) && data.pending.length ? `<span class="pill warn">${esc(data.pending.length)} provedor(es) ainda rodando</span>` : ''}
+  `;
+  const list = $('#sourceList');
+  list.innerHTML = '';
+  if (!servers.length) {
+    list.innerHTML = '<div class="state">Nenhuma fonte encontrada para esse título. Tente outro episódio, outro tipo ou todos os provedores.</div>';
+  }
+  for (const s of servers) {
+    const el = document.createElement('div');
+    el.className = 'source';
+    const url = String(s.url || '');
+    const original = String(s.originalUrl || '');
+    const hasOriginal = original && original !== url;
+    el.innerHTML = `
+      <div class="s-main">
+        <div class="s-name">${esc(s.name || s.provider || 'Fonte')}</div>
+        <div class="s-sub">
+          ${s.provider ? `<strong>${esc(s.provider)}</strong>` : ''}${s.group ? ` · grupo ${esc(s.group)}` : ''}
+          ${s.arrival_ms != null ? ` · chegou em ${esc(fmtMs(s.arrival_ms))}` : ''}
         </div>
-        <div class="fontes">
-          ${item.fontes.length ? item.fontes.map(f => `<span>${f}</span>`).join('') : '<span>sem fonte</span>'}
+        <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
+          ${s.quality ? `<span class="badge-q">${esc(s.quality)}</span>` : ''}
+          ${audioBadge(s)}
+          ${s.kind ? `<span class="badge-kind">${esc(s.kind === 'hls' ? 'HLS' : s.kind)}</span>` : ''}
         </div>
-        <div class="links">
-          <a href="${item.link_site}" target="_blank" rel="noopener">Buscar no site</a>
-          ${item.link_tmdb ? `<a href="${item.link_tmdb}" target="_blank" rel="noopener">TMDB</a>` : ''}
-        </div>
-        <div class="date">${fmtDate(item.inserido_em)}</div>
+      </div>
+      <div class="s-actions">
+        <button type="button" class="btn small" data-act="copy">Copiar URL</button>
+        <a class="btn small" href="${escAttr(url)}" target="_blank" rel="noopener" style="text-decoration:none;display:inline-block">Abrir</a>
+        ${hasOriginal ? '<button type="button" class="btn small ghost" data-act="copy-original">Copiar URL original</button>' : ''}
       </div>
     `;
-    return el;
+    el.querySelector('[data-act="copy"]').addEventListener('click', (e) => copyText(url, e.currentTarget));
+    const origBtn = el.querySelector('[data-act="copy-original"]');
+    if (origBtn) origBtn.addEventListener('click', (e) => copyText(original, e.currentTarget));
+    list.appendChild(el);
   }
+  $('#extractResult').hidden = false;
+}
 
-  async function load() {
-    stateEl.textContent = 'Carregando…';
-    stateEl.className = 'loading';
-    stateEl.style.display = 'block';
-    grid.innerHTML = '';
+function renderDiagnostics(data) {
+  const wrap = $('#diagWrap');
+  const timings = (data.diagnostics && data.diagnostics.timings) || {};
+  const names = Object.keys(timings).sort();
+  if (!names.length) { wrap.innerHTML = '<p class="hint">Sem diagnóstico por provedor nesta resposta.</p>'; return; }
+  const rows = names.map((name) => {
+    const t = timings[name] || {};
+    const status = String(t.status || '—');
+    const chipClass = status === 'ok' ? 'status-ok' : status === 'deadline' ? 'status-deadline'
+      : status === 'error' ? 'status-error' : status === 'running' ? 'status-running' : 'status-other';
+    return `<tr><td>${esc(name)}</td><td><span class="status-chip ${chipClass}">${esc(status)}</span></td><td>${esc(t.ms == null ? '—' : fmtMs(t.ms))}</td><td>${esc(t.count == null ? '—' : String(t.count))}</td>${t.error ? `<td>${esc(String(t.error).slice(0, 120))}</td>` : '<td></td>'}</tr>`;
+  }).join('');
+  wrap.innerHTML = `
+    <table class="diag">
+      <thead><tr><th>Provedor</th><th>Status</th><th>Tempo</th><th>Fontes</th><th>Erro</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
 
-    const params = new URLSearchParams({
-      secret: SECRET,
-      limit: String(limit),
-      offset: String(offset),
-    });
-    const q = $('#q').value.trim();
-    const type = $('#type').value;
-    if (q) params.set('q', q);
-    if (type) params.set('type', type);
-
-    try {
-      const r = await fetch(`/api/admin-recent?${params.toString()}`);
-      const data = await r.json();
-      if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
-
-      total = data.total;
-      statEl.innerHTML = `<b>${data.total}</b> no total · <b>${data.itens.length}</b> nesta página · fila: ${data.pendentes_por_tipo.map(p => `${p.media_type}=${p.total}`).join(' · ') || '0'}`;
-
-      if (!data.itens.length) {
-        stateEl.textContent = 'Nenhum item encontrado com esses filtros.';
-        stateEl.className = 'empty';
-        return;
-      }
-
-      stateEl.style.display = 'none';
-      for (const item of data.itens) grid.appendChild(card(item));
-    } catch (e) {
-      stateEl.textContent = `Erro: ${e.message}. Se for 401, confira o ?secret= na URL.`;
-      stateEl.className = 'error';
+async function fetchSources() {
+  if (!selected || !(selected.tmdb_id || selected.imdb_id)) return;
+  const btn = $('#fetchSources');
+  const state = $('#extractState');
+  const result = $('#extractResult');
+  btn.disabled = true;
+  result.hidden = true;
+  showState(state, 'Buscando fontes… isso pode levar alguns segundos.');
+  try {
+    const params = extractParams();
+    const { ok, status, data } = await fetchJson(`/api/extract?${params.toString()}`);
+    if (!ok) {
+      let msg = (data && data.error) || `HTTP ${status}`;
+      if (status === 400) msg = 'Informe um TMDB ID ou um IMDb ID válido (tt…).';
+      else if (status === 500) msg = 'Erro interno ao extrair fontes. Tente novamente em instantes.';
+      throw new Error(msg);
     }
+    if (!data || data.success === false) throw new Error((data && data.error) || 'A API não retornou fontes.');
+    showState(state, '');
+    renderSources(data);
+    renderDiagnostics(data);
+  } catch (e) {
+    result.hidden = true;
+    showState(state, `Erro: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = !(selected && (selected.tmdb_id || selected.imdb_id));
   }
+}
+/* ---------- Enfileirar no catálogo (POST /api/admin-enqueue) ----------
+   Fluxo: enfileirar → process-pending (até 4 por ciclo) → só entra no
+   catálogo se o /api/extract achar pelo menos 1 fonte válida. Sem fonte,
+   fica na fila e tenta de novo depois de 24h. */
+async function enqueueSelected() {
+  if (!selected || !selected.tmdb_id) return;
+  const btn = $('#enqueueBtn');
+  const state = $('#enqueueState');
+  btn.disabled = true;
+  showState(state, 'Enfileirando…');
+  try {
+    const params = new URLSearchParams({ secret: SECRET });
+    const r = await fetch(`/api/admin-enqueue?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tmdb_id: Number(selected.tmdb_id),
+        media_type: isSeries(selected) ? 'series' : 'movie',
+        title: selected.title || '',
+        year: selected.year || null,
+      }),
+    });
+    let data = null;
+    try { data = await r.json(); } catch (_) { /* corpo não-JSON */ }
+    if (!r.ok || !data || !data.ok) {
+      const msg = (data && data.error) || `HTTP ${r.status}`;
+      throw new Error(msg + (r.status === 401 ? ' (HTTP 401) — confira o ?secret= na URL.' : ''));
+    }
+    const messages = {
+      enfileirado: 'Enfileirado — vai para o catálogo no próximo ciclo do process-pending, se tiver fonte.',
+      ja_na_fila: 'Já na fila — deixei elegível de novo para o próximo ciclo do process-pending.',
+      ja_no_catalogo: 'Já no catálogo — não precisa enfileirar.',
+    };
+    showState(state, messages[data.status] || `Status: ${data.status}`);
+  } catch (e) {
+    showState(state, `Erro: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = !(selected && selected.tmdb_id);
+  }
+}
+$('#enqueueBtn').addEventListener('click', enqueueSelected);
+$('#fetchSources').addEventListener('click', fetchSources);
 
-  $('#reload').addEventListener('click', () => { offset = 0; load(); });
-  $('#q').addEventListener('input', () => { clearTimeout(window._t); window._t = setTimeout(() => { offset = 0; load(); }, 300); });
-  $('#type').addEventListener('change', () => { offset = 0; load(); });
-  $('#prev').addEventListener('click', () => { if (offset > 0) { offset = Math.max(0, offset - limit); load(); } });
-  $('#next').addEventListener('click', () => { if (offset + limit < total) { offset += limit; load(); } });
+/* ---------- ABA 3 — Chaves de acesso (tudo no navegador) ----------
+   Nada sai daqui: a chave e a combinação são calculadas no navegador
+   com Web Crypto (mesma lógica de scripts/gerar-chave.mjs e
+   scripts/combinacao.mjs). O ACCESS_SECRET fica só no localStorage
+   deste navegador. O JSON gerado precisa ir para o ACCESS_KEYS da
+   Vercel + redeploy do site — o painel não escreve na Vercel. */
+const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const COMBO_WINDOW_MS = 120_000;
+const LS_SECRET = 'sfx_facade_secret';
+const LS_KEYS = 'sfx_generated_keys';
+let comboTimer = null;
 
-  load();
+function bytesToHex(bytes) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function sha256HexStr(str) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return bytesToHex(new Uint8Array(digest));
+}
+async function hmacSha256Bytes(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return new Uint8Array(sig);
+}
+function randomAccessKey() {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < 12; i++) out += KEY_ALPHABET[bytes[i] % KEY_ALPHABET.length];
+  return `SFX-${out.slice(0, 4)}-${out.slice(4, 8)}-${out.slice(8, 12)}`;
+}
+async function comboFor(secret, date) {
+  const counter = Math.floor(date.getTime() / COMBO_WINDOW_MS);
+  const mac = await hmacSha256Bytes(secret, `fachada:${counter}`);
+  return {
+    altura: 150 + (mac[0] % 46),
+    peso: 50 + (mac[1] % 71),
+    expiraEmMs: (counter + 1) * COMBO_WINDOW_MS - date.getTime(),
+  };
+}
+function loadStoredKeys() {
+  try { return JSON.parse(localStorage.getItem(LS_KEYS) || '[]'); } catch (_) { return []; }
+}
+function saveStoredKeys(list) {
+  try { localStorage.setItem(LS_KEYS, JSON.stringify(list)); } catch (_) { /* armazenamento indisponível */ }
+}
+function renderStoredKeys() {
+  const list = loadStoredKeys();
+  const wrap = $('#keysList');
+  const empty = $('#keysEmpty');
+  if (!wrap) return;
+  empty.hidden = list.length > 0;
+  wrap.innerHTML = list.map((k) => `
+    <div class="result-item" style="cursor:default">
+      <div style="flex:1;min-width:0">
+        <div class="r-title">${esc(k.label || '(sem nome)')}</div>
+        <div class="r-meta">criada em ${esc(fmtDate(k.created) || '—')}</div>
+        <div class="k-id">${esc(k.id)} · ${esc((k.hash || '').slice(0, 16))}…</div>
+      </div>
+      <button type="button" class="btn small" data-copy-record='${escAttr(JSON.stringify(k.record))}'>Copiar JSON</button>
+    </div>
+  `).join('');
+  wrap.querySelectorAll('[data-copy-record]').forEach((b) => {
+    b.addEventListener('click', () => copyText(b.dataset.copyRecord, b));
+  });
+}
+async function refreshCombo() {
+  const secret = ($('#facadeSecret').value || '').trim();
+  const box = $('#comboBox');
+  const state = $('#comboState');
+  if (!secret) {
+    showState(state, 'Cole o ACCESS_SECRET acima para ver a combinação.', 'error');
+    box.hidden = true;
+    return;
+  }
+  try { localStorage.setItem(LS_SECRET, secret); } catch (_) { /* sem armazenamento */ }
+  try {
+    const now = new Date();
+    const atual = await comboFor(secret, now);
+    const proxima = await comboFor(secret, new Date(now.getTime() + COMBO_WINDOW_MS));
+    $('#comboCurrent').textContent = `Atual: ${atual.altura} cm · ${atual.peso} kg`;
+    $('#comboNext').textContent = `Próxima: ${proxima.altura} cm · ${proxima.peso} kg`;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((comboFor._lastExp || 0) / 1000));
+      $('#comboCountdown').textContent = left > 0 ? `Troca em ~${left}s — a anterior, a atual e a próxima valem.` : 'Calculando…';
+    };
+    comboFor._lastExp = atual.expiraEmMs;
+    tick();
+    if (comboTimer) clearInterval(comboTimer);
+    comboTimer = setInterval(async () => {
+      const s = ($('#facadeSecret').value || '').trim();
+      if (!s || $('#tab-keys').hidden) { clearInterval(comboTimer); comboTimer = null; return; }
+      const n = new Date();
+      const a = await comboFor(s, n);
+      const p = await comboFor(s, new Date(n.getTime() + COMBO_WINDOW_MS));
+      $('#comboCurrent').textContent = `Atual: ${a.altura} cm · ${a.peso} kg`;
+      $('#comboNext').textContent = `Próxima: ${p.altura} cm · ${p.peso} kg`;
+      comboFor._lastExp = a.expiraEmMs;
+      tick();
+    }, 1000);
+    showState(state, '');
+    box.hidden = false;
+  } catch (e) {
+    showState(state, `Erro ao calcular: ${e.message}`, 'error');
+    box.hidden = true;
+  }
+}
+async function generateAccessKey() {
+  const label = ($('#keyLabel').value || '').trim();
+  const result = $('#keyResult');
+  const state = $('#keyState');
+  if (!label) {
+    showState(state, 'Informe para quem é a chave.', 'error');
+    result.hidden = true;
+    return;
+  }
+  try {
+    const key = randomAccessKey();
+    const hash = await sha256HexStr(key);
+    const id = `key-${Date.now().toString(36)}`;
+    const record = { id, hash, label };
+    $('#keyPlain').value = key;
+    $('#keyJson').value = JSON.stringify(record);
+    showState(state, '');
+    result.hidden = false;
+    const list = loadStoredKeys();
+    list.unshift({ id, label, hash, created: new Date().toISOString(), record });
+    saveStoredKeys(list.slice(0, 50));
+    renderStoredKeys();
+    $('#keyLabel').value = '';
+  } catch (e) {
+    showState(state, `Erro ao gerar: ${e.message}`, 'error');
+    result.hidden = true;
+  }
+}
+(function initKeysTab() {
+  try {
+    const saved = localStorage.getItem(LS_SECRET);
+    if (saved) $('#facadeSecret').value = saved;
+  } catch (_) { /* sem armazenamento */ }
+  $('#showCombo').addEventListener('click', refreshCombo);
+  $('#facadeSecret').addEventListener('keydown', (e) => { if (e.key === 'Enter') refreshCombo(); });
+  $('#forgetSecret').addEventListener('click', () => {
+    try { localStorage.removeItem(LS_SECRET); } catch (_) { /* sem armazenamento */ }
+    $('#facadeSecret').value = '';
+    $('#comboBox').hidden = true;
+    if (comboTimer) { clearInterval(comboTimer); comboTimer = null; }
+    showState($('#comboState'), 'Segredo apagado deste navegador.');
+  });
+  $('#genKey').addEventListener('click', generateAccessKey);
+  $('#keyLabel').addEventListener('keydown', (e) => { if (e.key === 'Enter') generateAccessKey(); });
+  $('#copyKey').addEventListener('click', (e) => copyText($('#keyPlain').value, e.currentTarget));
+  $('#copyKeyJson').addEventListener('click', (e) => copyText($('#keyJson').value, e.currentTarget));
+  renderStoredKeys();
+})();
 </script>
 </body>
 </html>
