@@ -12,6 +12,7 @@ import proxyHandler from './handlers/proxy.js';
 import syncTmdbHandler from './handlers/sync-tmdb.js';
 import processPendingHandler from './handlers/process-pending.js';
 import adminRecentHandler from './handlers/admin-recent.js';
+import novosHandler from './handlers/novos.js';
 import adminEnqueueHandler from './handlers/admin-enqueue.js';
 import pushSubscribeHandler from './handlers/push-subscribe.js';
 
@@ -22,6 +23,7 @@ const ROUTES = {
   '/api/sync-tmdb': syncTmdbHandler,
   '/api/process-pending': processPendingHandler,
   '/api/admin-recent': adminRecentHandler,
+  '/api/novos': novosHandler,
   '/api/admin-enqueue': adminEnqueueHandler,
   '/api/push-subscribe': pushSubscribeHandler,
 };
