@@ -1,5 +1,5 @@
 # wrangler.toml — projeto testar no Cloudflare Workers
-name = "testar"
+name = "streamflix-apis-cloudflare"
 main = "src/index.js"
 compatibility_date = "2025-12-01"
 # nodejs_compat: dá process.env, Buffer e node:crypto no Workers.
@@ -17,11 +17,10 @@ binding = "ASSETS"
 # Vars NÃO-secretas. Segredos vão com `wrangler secret put` (ver README).
 [vars]
 # URL pública deste Worker — usada pelo process-pending (cron) para chamar
-# o /api/extract do próprio Worker. TROQUE pelo seu endereço real depois
-# do primeiro deploy (ex.: https://testar.seu-subdominio.workers.dev).
+# o /api/extract do próprio Worker.
 # Nas chamadas HTTP normais o roteador já usa a origem do pedido, então
 # essa var só é essencial para o cron agendado.
-FONTES_API_BASE = "https://testar.seu-subdominio.workers.dev"
+FONTES_API_BASE = "https://streamflix-apis-cloudflare.samtestesoparaisso.workers.dev"
 
 # Cron: sync-tmdb 03:00 todo dia; process-pending a cada 15 minutos.
 # Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
