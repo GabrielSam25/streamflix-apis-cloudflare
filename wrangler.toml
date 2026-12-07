@@ -22,6 +22,15 @@ binding = "ASSETS"
 # essa var só é essencial para o cron agendado.
 FONTES_API_BASE = "https://streamflix-apis-cloudflare.samtestesoparaisso.workers.dev"
 
+# Processa 1 pendente por execucao (era 4): o limite gratis do Workers e
+# de 50 subrequests por invocacao, e as buscas do extract contam no mesmo
+# orcamento do process-pending (o service binding SELF nao isola o
+# orcamento). 1 extract usa ~25-45 subrequests; com 4 por execucao o
+# orcamento estourava antes do UPDATE/INSERT e tudo caia em "erro".
+# Com 1 por vez (1 SELECT + 1 extract + 1 UPDATE) cabe no limite.
+# Definitivo seria o plano pago (US$ 5/mes, limite 1000); ai pode voltar a 4.
+PENDING_BATCH_SIZE = "1"
+
 # Cron: sync-tmdb 03:00 todo dia; process-pending a cada 15 minutos.
 # Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
 [triggers]
