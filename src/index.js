@@ -62,7 +62,7 @@ async function handleApi(request, env, ctx) {
   // pedido) e, sem ela, a origem do pedido HTTP.
   const extra =
     handler === processPendingHandler
-      ? { fontesBase: env.FONTES_API_BASE || url.origin }
+      ? { fontesBase: env.FONTES_API_BASE || url.origin, selfFetch: env.SELF }
       : {};
   const response = await invokeHandler(handler, request, env, ctx, extra);
   return withCors(response);
