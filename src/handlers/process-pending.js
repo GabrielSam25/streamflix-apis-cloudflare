@@ -1,18 +1,13 @@
 import { neon } from '@neondatabase/serverless';
+import { invokeHandler } from '../adapter.js';
+import extractHandler from './extract.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 30 };
 
-// URL da sua API multi-provedores (extract.js)
-// [Workers] FONTES_BASE era uma const no topo do modulo. No Workers o
-// process-pending chama o /api/extract DO PROPRIO Worker, entao a base
-// pode vir de req.fontesBase (o roteador Workers preenche com a origem
-// do pedido HTTP) ou de FONTES_API_BASE. Sem nenhum dos dois, cai no
-// comportamento original (a API na Vercel).
-function fontesBase(req) {
-  const raw = req?.fontesBase || process.env.FONTES_API_BASE || 'https://testar-fontes.vercel.app';
-  return String(raw).replace(/\/$/, '');
-}
-
+// O extract é chamado EM-PROCESSO (invokeHandler), não por fetch() na URL
+// pública do próprio Worker: o subrequest HTTP para o workers.dev do
+// próprio Worker devolvia 404 sistemático (e 530 quando a var estava com
+// o placeholder), mesmo com a rota respondendo 200 de fora.
 // Quantos pendentes processar por execução. Mantenha baixo por causa dos 30s da Vercel.
 const BATCH_SIZE = Math.min(Math.max(Number(process.env.PENDING_BATCH_SIZE || 4), 1), 10);
 
@@ -39,7 +34,7 @@ function hostOf(url) {
  * Chama a API multi-provedores (/extract) e devolve um array de fontes válidas.
  * A API retorna `servers` e `streams` (iguais) — escolhemos `servers`.
  */
-async function buscarFontes({ tmdbId, mediaType, title, year }, fontesBaseUrl) {
+async function buscarFontes({ tmdbId, mediaType, title, year }) {
   const type = mediaType === 'movie' ? 'movie' : 'tv';
   const params = new URLSearchParams();
   params.set('type', type);
@@ -52,11 +47,16 @@ async function buscarFontes({ tmdbId, mediaType, title, year }, fontesBaseUrl) {
   params.set('deadline', '15000');
   params.set('order', 'arrival');
 
-  const url = `${fontesBaseUrl}/api/extract?${params.toString()}`;
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), FONTES_TIMEOUT_MS);
+  // Chamada em-processo ao extract (sem sair do Worker): o invokeHandler
+  // monta req/res estilo Vercel em cima de um Request sintético.
+  const url = `https://internal/api/extract?${params.toString()}`;
   try {
-    const r = await fetch(url, { signal: ctrl.signal });
+    const r = await Promise.race([
+      invokeHandler(extractHandler, new Request(url), {}, null),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), FONTES_TIMEOUT_MS)
+      ),
+    ]);
     if (!r.ok) {
       return { ok: false, status: r.status, error: `http_${r.status}`, fontes: [] };
     }
@@ -67,8 +67,6 @@ async function buscarFontes({ tmdbId, mediaType, title, year }, fontesBaseUrl) {
     return { ok: true, status: r.status, fontes: validas, raw: data };
   } catch (e) {
     return { ok: false, status: 0, error: e.name === 'AbortError' ? 'timeout' : String(e?.message || e), fontes: [] };
-  } finally {
-    clearTimeout(t);
   }
 }
 
@@ -142,15 +140,12 @@ export default async function handler(req, res) {
 
     try {
       // 2. Chama a API de fontes
-      const busca = await buscarFontes(
-        {
-          tmdbId: pendente.tmdb_id,
-          mediaType: pendente.media_type,
-          title: pendente.title,
-          year: pendente.year,
-        },
-        fontesBase(req)
-      );
+      const busca = await buscarFontes({
+        tmdbId: pendente.tmdb_id,
+        mediaType: pendente.media_type,
+        title: pendente.title,
+        year: pendente.year,
+      });
 
       // 2.1 API indisponível → não pune, tenta de novo no próximo ciclo
       if (!busca.ok) {
