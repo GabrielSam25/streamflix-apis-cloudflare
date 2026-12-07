@@ -34,7 +34,7 @@ function hostOf(url) {
  * Chama a API multi-provedores (/extract) e devolve um array de fontes válidas.
  * A API retorna `servers` e `streams` (iguais) — escolhemos `servers`.
  */
-async function buscarFontes({ tmdbId, mediaType, title, year }) {
+async function buscarFontes({ tmdbId, mediaType, title, year }, fetcher) {
   const type = mediaType === 'movie' ? 'movie' : 'tv';
   const params = new URLSearchParams();
   params.set('type', type);
@@ -47,15 +47,22 @@ async function buscarFontes({ tmdbId, mediaType, title, year }) {
   params.set('deadline', '15000');
   params.set('order', 'arrival');
 
-  // Chamada em-processo ao extract (sem sair do Worker): o invokeHandler
-  // monta req/res estilo Vercel em cima de um Request sintético.
+  // Como chamar o extract:
+  // 1) Via service binding (fetcher): cada chamada é uma invocação
+  //    separada do Worker, com seu próprio orçamento de 50 subrequests —
+  //    sem ele, o extract em-processo somava com as queries Neon e
+  //    estourava "Too many subrequests" no mesmo invocation.
+  // 2) Sem binding (ex.: Vercel): em-processo via invokeHandler.
   const url = `https://internal/api/extract?${params.toString()}`;
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), FONTES_TIMEOUT_MS)
+  );
   try {
     const r = await Promise.race([
-      invokeHandler(extractHandler, new Request(url), {}, null),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), FONTES_TIMEOUT_MS)
-      ),
+      fetcher && typeof fetcher.fetch === 'function'
+        ? fetcher.fetch(new Request(url))
+        : invokeHandler(extractHandler, new Request(url), {}, null),
+      timeout,
     ]);
     if (!r.ok) {
       return { ok: false, status: r.status, error: `http_${r.status}`, fontes: [] };
@@ -140,12 +147,15 @@ export default async function handler(req, res) {
 
     try {
       // 2. Chama a API de fontes
-      const busca = await buscarFontes({
-        tmdbId: pendente.tmdb_id,
-        mediaType: pendente.media_type,
-        title: pendente.title,
-        year: pendente.year,
-      });
+      const busca = await buscarFontes(
+        {
+          tmdbId: pendente.tmdb_id,
+          mediaType: pendente.media_type,
+          title: pendente.title,
+          year: pendente.year,
+        },
+        req.selfFetch
+      );
 
       // 2.1 API indisponível → não pune, tenta de novo no próximo ciclo
       if (!busca.ok) {
