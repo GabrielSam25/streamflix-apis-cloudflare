@@ -26,3 +26,11 @@ FONTES_API_BASE = "https://streamflix-apis-cloudflare.samtestesoparaisso.workers
 # Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
 [triggers]
 crons = ["0 3 * * *", "*/15 * * * *"]
+
+# Service binding para o próprio Worker: o process-pending chama o extract
+# por aqui (env.SELF.fetch) em vez de fetch() na URL pública — cada chamada
+# é uma invocação separada, com seu próprio orçamento de 50 subrequests e
+# sem passar pela borda pública (que devolvia 404 no self-fetch).
+[[services]]
+binding = "SELF"
+service = "streamflix-apis-cloudflare"
