@@ -1950,13 +1950,12 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
 
     // [2] getVideo (POST — o GET devolve HTML, o POST devolve o JSON) -> master HLS + legendas
     const embedOrigin = new URL(finalEmbedUrl).origin;
-    let masterUrl = null;
-    let subtitles = [];
     let lastPreview = '';
-    let usedToken = null;
 
+    // parseGetVideo e puro: devolve { masterUrl, subtitles } ou null (sem escrever em variavel compartilhada,
+    // porque os hashes sao tentados em paralelo e dois sucessos nao podem se sobrescrever).
     const parseGetVideo = (vData) => {
-      if (!vData || typeof vData !== 'object') return false;
+      if (!vData || typeof vData !== 'object') return null;
       let src = null;
       const s = vData.sources ?? vData.source ?? vData.securedLink ?? vData.videoSource ?? null;
       if (typeof s === 'string' && /^https?:\/\//i.test(s)) src = s;
@@ -1969,8 +1968,8 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
         const u = s.file || s.url || s.src || '';
         if (/^https?:\/\//i.test(u)) src = u;
       }
-      if (!src) return false;
-      masterUrl = src;
+      if (!src) return null;
+      let subtitles = [];
       const tr = vData.tracks ?? vData.subtitles ?? vData.captions ?? [];
       if (Array.isArray(tr)) {
         const LANG_LABEL_MAP = { 'português': 'por', 'portugues': 'por', 'pt-br': 'por', 'pt': 'por', 'english': 'eng', 'inglês': 'eng', 'ingles': 'eng', 'español': 'spa', 'espanhol': 'spa', 'spanish': 'spa', 'français': 'fra', 'frances': 'fra', 'french': 'fra' };
@@ -1992,7 +1991,7 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
           return { label, lang, url };
         }).filter(Boolean);
       }
-      return true;
+      return { masterUrl: src, subtitles };
     };
 
     const tryGetVideo = async (token, useForceRelay) => {
@@ -2009,25 +2008,31 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
           ...(cookies ? { 'Cookie': cookies } : {}),
         },
         body: `hash=${encodeURIComponent(token)}&r=${encodeURIComponent(finalEmbedUrl)}`,
-      }, { directTimeoutMs: 8000, forceRelay: useForceRelay });
+      }, { directTimeoutMs: 6000, forceRelay: useForceRelay });
       if (pTracked.res.ok) {
         const raw = await pTracked.res.text();
         let j = null; try { j = JSON.parse(raw); } catch {}
-        if (j && parseGetVideo(j)) { diag.getVideo_via = pTracked.via; diag.getVideo_metodo = 'POST'; return true; }
+        const parsed = j ? parseGetVideo(j) : null;
+        if (parsed) { diag.getVideo_via = pTracked.via; diag.getVideo_metodo = 'POST'; return { ok: true, token, ...parsed }; }
         lastPreview = raw.slice(0, 140);
       } else lastPreview = `http_${pTracked.res.status}(${pTracked.via})`;
-      return false;
+      return { ok: false, token };
     };
 
-    let ok = false;
-    for (const token of hashList) {
-      ok = await tryGetVideo(token, preferRelay);
-      if (ok) { usedToken = token; break; }
-      if (preferRelay) {
-        ok = await tryGetVideo(token, false);
-        if (ok) { usedToken = token; break; }
-      }
+    // Tenta os hashes em paralelo (o 1o costuma ser de sessao/imagem e o 2o o do video);
+    // em serie eles somavam e estouravam a janela early quando rodava com todos os provedores.
+    const attempts = hashList.map((token) => tryGetVideo(token, preferRelay));
+    const settled = await Promise.allSettled(attempts);
+    let winner = settled.find((r) => r.status === 'fulfilled' && r.value?.ok)?.value || null;
+    if (!winner && preferRelay) {
+      const retry = hashList.map((token) => tryGetVideo(token, false));
+      const settled2 = await Promise.allSettled(retry);
+      winner = settled2.find((r) => r.status === 'fulfilled' && r.value?.ok)?.value || null;
     }
+    const ok = !!winner;
+    const usedToken = winner?.token || null;
+    const masterUrl = winner?.masterUrl || null;
+    const subtitles = winner?.subtitles || [];
     diag.token = usedToken;
     if (!ok || !masterUrl) {
       diag.status = 'getVideo_sem_fonte';
