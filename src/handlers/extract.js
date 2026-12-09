@@ -2002,6 +2002,7 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
 
     const parseGetVideo = (vData) => {
       if (!vData || typeof vData !== 'object') return false;
+      diag.getVideo_keys = Object.keys(vData);
       let src = null;
       const s = vData.sources ?? vData.source ?? vData.securedLink ?? vData.videoSource ?? null;
       if (typeof s === 'string' && /^https?:\/\//i.test(s)) src = s;
