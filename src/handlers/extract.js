@@ -1900,7 +1900,9 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
 
   try {
     // [1] GET embed do vaiquecol -> extrai o token `data` (hash 32 hex)
-    const preferRelay = !!RELAY_URL;
+    // Nao forca relay: o direto funciona p/ vaiquecol e e mais rapido; o rfetchTracked
+    // cai pro relay sozinho se o direto der 403/5xx. Forcar relay deixava o provedor
+    // lento quando rodava junto com todos os outros (o Rauls nao aparecia no admin).
     const fetchEmbed = async (targetUrl, ref, forceRelayFlag) => {
       const tracked = await rfetchTracked(targetUrl, {
         redirect: 'follow',
@@ -1911,15 +1913,15 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
           'Referer': ref,
           ...(cookies ? { 'Cookie': cookies } : {}),
         },
-      }, { directTimeoutMs: 8000, forceRelay: forceRelayFlag });
+      }, { directTimeoutMs: 5000, forceRelay: forceRelayFlag });
       cookies = mergeCookies(cookies, extractCookieHeader(tracked.res));
       return tracked;
     };
 
-    let embedTracked = await fetchEmbed(embedUrl, `${PLENOFLU_BASE}/`, preferRelay);
-    if (!embedTracked.res.ok && preferRelay) {
+    let embedTracked = await fetchEmbed(embedUrl, `${PLENOFLU_BASE}/`, false);
+    if (!embedTracked.res.ok) {
       cookies = '';
-      embedTracked = await fetchEmbed(embedUrl, `${PLENOFLU_BASE}/`, false);
+      embedTracked = await fetchEmbed(embedUrl, `${PLENOFLU_BASE}/`, true);
     }
     diag.embed_via = embedTracked.via;
     if (!embedTracked.res.ok) { diag.status = `embed_${embedTracked.res.status}`; return []; }
@@ -2008,7 +2010,7 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
           ...(cookies ? { 'Cookie': cookies } : {}),
         },
         body: `hash=${encodeURIComponent(token)}&r=${encodeURIComponent(finalEmbedUrl)}`,
-      }, { directTimeoutMs: 6000, forceRelay: useForceRelay });
+      }, { directTimeoutMs: 5000, forceRelay: useForceRelay });
       if (pTracked.res.ok) {
         const raw = await pTracked.res.text();
         let j = null; try { j = JSON.parse(raw); } catch {}
@@ -2021,14 +2023,10 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
 
     // Tenta os hashes em paralelo (o 1o costuma ser de sessao/imagem e o 2o o do video);
     // em serie eles somavam e estouravam a janela early quando rodava com todos os provedores.
-    const attempts = hashList.map((token) => tryGetVideo(token, preferRelay));
+    // Sem retry com o outro metodo: o rfetchTracked ja tenta direto->relay dentro de cada chamada.
+    const attempts = hashList.map((token) => tryGetVideo(token, false));
     const settled = await Promise.allSettled(attempts);
-    let winner = settled.find((r) => r.status === 'fulfilled' && r.value?.ok)?.value || null;
-    if (!winner && preferRelay) {
-      const retry = hashList.map((token) => tryGetVideo(token, false));
-      const settled2 = await Promise.allSettled(retry);
-      winner = settled2.find((r) => r.status === 'fulfilled' && r.value?.ok)?.value || null;
-    }
+    const winner = settled.find((r) => r.status === 'fulfilled' && r.value?.ok)?.value || null;
     const ok = !!winner;
     const usedToken = winner?.token || null;
     const masterUrl = winner?.masterUrl || null;
