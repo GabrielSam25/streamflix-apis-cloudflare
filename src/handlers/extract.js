@@ -1989,15 +1989,16 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
       }
     }
     if (!candidates.length) { diag.status = 'sem_token'; return []; }
-    const token = candidates[0];
-    diag.token = token;
+    // A pagina pode trazer varios hashes (sessao, imagem, video); tenta os 2 primeiros.
+    const hashList = candidates.slice(0, VAQUECOL_MAX_HASHES);
+    diag.tokens = hashList;
 
     // [5] getVideo -> master HLS + legendas
     const embedOrigin = new URL(finalEmbedUrl).origin;
-    const videoApi = `${embedOrigin}/player/index.php?data=${token}&do=getVideo`;
     let masterUrl = null;
     let subtitles = [];
     let lastPreview = '';
+    let usedToken = null;
 
     const parseGetVideo = (vData) => {
       if (!vData || typeof vData !== 'object') return false;
@@ -2040,7 +2041,8 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
     };
 
     // GET primeiro (fluxo descrito), depois POST (padrao que o vaiquecol ja usa)
-    const tryGetVideo = async (useForceRelay) => {
+    const tryGetVideo = async (token, useForceRelay) => {
+      const videoApi = `${embedOrigin}/player/index.php?data=${token}&do=getVideo`;
       const gTracked = await rfetchTracked(videoApi, {
         headers: {
           'User-Agent': BROWSER_UA,
@@ -2078,8 +2080,16 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
       return false;
     };
 
-    let ok = await tryGetVideo(preferRelay);
-    if (!ok && preferRelay) ok = await tryGetVideo(false);
+    let ok = false;
+    for (const token of hashList) {
+      ok = await tryGetVideo(token, preferRelay);
+      if (ok) { usedToken = token; break; }
+      if (preferRelay) {
+        ok = await tryGetVideo(token, false);
+        if (ok) { usedToken = token; break; }
+      }
+    }
+    diag.token = usedToken;
     if (!ok || !masterUrl) {
       diag.status = 'getVideo_sem_fonte';
       if (lastPreview) diag.raw_preview = lastPreview;
