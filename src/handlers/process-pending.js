@@ -34,7 +34,7 @@ function hostOf(url) {
  * Chama a API multi-provedores (/extract) e devolve um array de fontes válidas.
  * A API retorna `servers` e `streams` (iguais) — escolhemos `servers`.
  */
-async function buscarFontes({ tmdbId, mediaType, title, year }, fetcher) {
+export async function buscarFontes({ tmdbId, mediaType, title, year }, fetcher) {
   const type = mediaType === 'movie' ? 'movie' : 'tv';
   const params = new URLSearchParams();
   params.set('type', type);
@@ -112,6 +112,146 @@ async function buscarDetalhesTmdb(tmdbId, mediaType) {
   }
 }
 
+/**
+ * Processa UM pendente (mesma logica do cron): busca fontes, se achar
+ * insere no catalogo e tira da fila; se nao achar, marca retry.
+ * Exportada para o admin-pending ("Processar agora" de um item).
+ * Devolve o mesmo objeto de resultado que o cron coloca em `resultados`.
+ */
+export async function processOnePending({ sql, pendente, fetcher }) {
+  try {
+    // 2. Chama a API de fontes
+    const busca = await buscarFontes(
+      {
+        tmdbId: pendente.tmdb_id,
+        mediaType: pendente.media_type,
+        title: pendente.title,
+        year: pendente.year,
+      },
+      fetcher
+    );
+
+    // 2.1 API indisponível → não pune, tenta de novo no próximo ciclo
+    if (!busca.ok) {
+      return {
+        tmdb_id: pendente.tmdb_id,
+        status: 'api_fontes_indisponivel',
+        error: busca.error || `status_${busca.status}`,
+      };
+    }
+
+    // 2.2 Nenhuma fonte encontrada → bloqueia por RETRY_HOURS
+    if (!busca.fontes.length) {
+      await sql`
+        UPDATE tmdb_pending
+        SET last_try_at = NOW(), tries = tries + 1
+        WHERE tmdb_id = ${pendente.tmdb_id} AND media_type = ${pendente.media_type}
+      `;
+      return {
+        tmdb_id: pendente.tmdb_id,
+        status: 'nao_encontrado',
+        retry_em_horas: RETRY_HOURS,
+      };
+    }
+
+    // 2.3 Tem fonte! Busca metadados no TMDB para enriquecer
+    const detalhes = await buscarDetalhesTmdb(pendente.tmdb_id, pendente.media_type);
+    const title = detalhes?.title || pendente.title || `TMDB ${pendente.tmdb_id}`;
+    const normalizedTitle = normalize(title);
+    const provider = 'hypetv'; // provider padrão do seu schema; ajuste se quiser outro
+    // provider_key: usa o tmdb_id + media_type para garantir unicidade
+    // (UNIQUE em catalog_items é provider+media_type+provider_key)
+    const providerKey = `tmdb-${pendente.media_type}-${pendente.tmdb_id}`;
+    const sourceAddedEpoch = Math.floor(Date.now() / 1000);
+
+    // 3. INSERT em catalog_items com ON CONFLICT na UNIQUE real
+    const [item] = await sql`
+      INSERT INTO catalog_items (
+        provider, media_type, provider_key,
+        title, normalized_title, year,
+        tmdb_id, imdb_id,
+        poster_url, backdrop_url, plot, cast_text, genre, rating,
+        status, source_added_epoch, metadata
+      ) VALUES (
+        ${provider}, ${pendente.media_type}, ${providerKey},
+        ${title}, ${normalizedTitle}, ${detalhes?.year || pendente.year || null},
+        ${pendente.tmdb_id}, ${detalhes?.imdb_id || null},
+        ${detalhes?.poster_url || null}, ${detalhes?.backdrop_url || null},
+        ${detalhes?.plot || null}, ${detalhes?.cast_text || null},
+        ${detalhes?.genre || null}, ${detalhes?.rating ?? null},
+        'active', ${sourceAddedEpoch},
+        ${JSON.stringify({
+          tmdb_synced_at: new Date().toISOString(),
+          fontes_api: 'extract',
+        })}::jsonb
+      )
+      ON CONFLICT (provider, media_type, provider_key) DO UPDATE SET
+        title        = EXCLUDED.title,
+        year         = EXCLUDED.year,
+        tmdb_id      = EXCLUDED.tmdb_id,
+        imdb_id      = EXCLUDED.imdb_id,
+        poster_url   = EXCLUDED.poster_url,
+        backdrop_url = EXCLUDED.backdrop_url,
+        plot         = EXCLUDED.plot,
+        cast_text    = EXCLUDED.cast_text,
+        genre        = EXCLUDED.genre,
+        rating       = EXCLUDED.rating,
+        last_seen_at = NOW(),
+        metadata     = catalog_items.metadata || EXCLUDED.metadata
+      RETURNING id
+    `;
+
+    // 4. INSERT em catalog_variants (uma linha por fonte encontrada)
+    //    O UNIQUE é (item_id, provider, stream_id), então a mesma fonte pode
+    //    aparecer múltiplas vezes no mesmo item sem conflito.
+    for (const fonte of busca.fontes) {
+      // stream_id: usa a URL (mais estável). Se sua fonte tiver ID próprio, use.
+      const streamId = hostOf(fonte.url) ? fonte.url : String(fonte.url).slice(0, 500);
+      await sql`
+        INSERT INTO catalog_variants (
+          item_id, provider, stream_id,
+          category_key, category_name, extension,
+          source_added_epoch, metadata
+        ) VALUES (
+          ${item.id}, ${fonte.provider || provider}, ${streamId},
+          ${fonte.kind || null}, ${fonte.name || null}, ${fonte.kind || null},
+          ${sourceAddedEpoch},
+          ${JSON.stringify({
+            quality: fonte.quality || null,
+            dub: !!fonte.dub,
+            original_url: fonte.originalUrl || fonte.url,
+          })}::jsonb
+        )
+        ON CONFLICT (item_id, provider, stream_id) DO UPDATE SET
+          category_key  = EXCLUDED.category_key,
+          category_name = EXCLUDED.category_name,
+          metadata      = catalog_variants.metadata || EXCLUDED.metadata
+      `;
+    }
+
+    // 5. Remove da fila — foi para o catálogo
+    await sql`
+      DELETE FROM tmdb_pending
+      WHERE tmdb_id = ${pendente.tmdb_id} AND media_type = ${pendente.media_type}
+    `;
+
+    return {
+      tmdb_id: pendente.tmdb_id,
+      status: 'inserido',
+      item_id: item.id,
+      fontes: busca.fontes.length,
+    };
+  } catch (err) {
+    console.error('process-pending:', pendente.tmdb_id, err);
+    // Erro no INSERT/UPDATE: NÃO marca last_try_at (tenta de novo no próximo ciclo)
+    return {
+      tmdb_id: pendente.tmdb_id,
+      status: 'erro',
+      error: String(err?.message || err).slice(0, 200),
+    };
+  }
+}
+
 export default async function handler(req, res) {
   if (req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) {
     return res.status(401).json({ ok: false, error: 'Não autorizado' });
@@ -144,140 +284,7 @@ export default async function handler(req, res) {
       resultados.push({ tmdb_id: pendente.tmdb_id, status: 'adiado_por_tempo' });
       break;
     }
-
-    try {
-      // 2. Chama a API de fontes
-      const busca = await buscarFontes(
-        {
-          tmdbId: pendente.tmdb_id,
-          mediaType: pendente.media_type,
-          title: pendente.title,
-          year: pendente.year,
-        },
-        req.selfFetch
-      );
-
-      // 2.1 API indisponível → não pune, tenta de novo no próximo ciclo
-      if (!busca.ok) {
-        resultados.push({
-          tmdb_id: pendente.tmdb_id,
-          status: 'api_fontes_indisponivel',
-          error: busca.error || `status_${busca.status}`,
-        });
-        continue;
-      }
-
-      // 2.2 Nenhuma fonte encontrada → bloqueia por RETRY_HOURS
-      if (!busca.fontes.length) {
-        await sql`
-          UPDATE tmdb_pending
-          SET last_try_at = NOW(), tries = tries + 1
-          WHERE tmdb_id = ${pendente.tmdb_id} AND media_type = ${pendente.media_type}
-        `;
-        resultados.push({
-          tmdb_id: pendente.tmdb_id,
-          status: 'nao_encontrado',
-          retry_em_horas: RETRY_HOURS,
-        });
-        continue;
-      }
-
-      // 2.3 Tem fonte! Busca metadados no TMDB para enriquecer
-      const detalhes = await buscarDetalhesTmdb(pendente.tmdb_id, pendente.media_type);
-      const title = detalhes?.title || pendente.title || `TMDB ${pendente.tmdb_id}`;
-      const normalizedTitle = normalize(title);
-      const provider = 'hypetv'; // provider padrão do seu schema; ajuste se quiser outro
-      // provider_key: usa o tmdb_id + media_type para garantir unicidade
-      // (UNIQUE em catalog_items é provider+media_type+provider_key)
-      const providerKey = `tmdb-${pendente.media_type}-${pendente.tmdb_id}`;
-      const sourceAddedEpoch = Math.floor(Date.now() / 1000);
-
-      // 3. INSERT em catalog_items com ON CONFLICT na UNIQUE real
-      const [item] = await sql`
-        INSERT INTO catalog_items (
-          provider, media_type, provider_key,
-          title, normalized_title, year,
-          tmdb_id, imdb_id,
-          poster_url, backdrop_url, plot, cast_text, genre, rating,
-          status, source_added_epoch, metadata
-        ) VALUES (
-          ${provider}, ${pendente.media_type}, ${providerKey},
-          ${title}, ${normalizedTitle}, ${detalhes?.year || pendente.year || null},
-          ${pendente.tmdb_id}, ${detalhes?.imdb_id || null},
-          ${detalhes?.poster_url || null}, ${detalhes?.backdrop_url || null},
-          ${detalhes?.plot || null}, ${detalhes?.cast_text || null},
-          ${detalhes?.genre || null}, ${detalhes?.rating ?? null},
-          'active', ${sourceAddedEpoch},
-          ${JSON.stringify({
-            tmdb_synced_at: new Date().toISOString(),
-            fontes_api: 'extract',
-          })}::jsonb
-        )
-        ON CONFLICT (provider, media_type, provider_key) DO UPDATE SET
-          title        = EXCLUDED.title,
-          year         = EXCLUDED.year,
-          tmdb_id      = EXCLUDED.tmdb_id,
-          imdb_id      = EXCLUDED.imdb_id,
-          poster_url   = EXCLUDED.poster_url,
-          backdrop_url = EXCLUDED.backdrop_url,
-          plot         = EXCLUDED.plot,
-          cast_text    = EXCLUDED.cast_text,
-          genre        = EXCLUDED.genre,
-          rating       = EXCLUDED.rating,
-          last_seen_at = NOW(),
-          metadata     = catalog_items.metadata || EXCLUDED.metadata
-        RETURNING id
-      `;
-
-      // 4. INSERT em catalog_variants (uma linha por fonte encontrada)
-      //    O UNIQUE é (item_id, provider, stream_id), então a mesma fonte pode
-      //    aparecer múltiplas vezes no mesmo item sem conflito.
-      for (const fonte of busca.fontes) {
-        // stream_id: usa a URL (mais estável). Se sua fonte tiver ID próprio, use.
-        const streamId = hostOf(fonte.url) ? fonte.url : String(fonte.url).slice(0, 500);
-        await sql`
-          INSERT INTO catalog_variants (
-            item_id, provider, stream_id,
-            category_key, category_name, extension,
-            source_added_epoch, metadata
-          ) VALUES (
-            ${item.id}, ${fonte.provider || provider}, ${streamId},
-            ${fonte.kind || null}, ${fonte.name || null}, ${fonte.kind || null},
-            ${sourceAddedEpoch},
-            ${JSON.stringify({
-              quality: fonte.quality || null,
-              dub: !!fonte.dub,
-              original_url: fonte.originalUrl || fonte.url,
-            })}::jsonb
-          )
-          ON CONFLICT (item_id, provider, stream_id) DO UPDATE SET
-            category_key  = EXCLUDED.category_key,
-            category_name = EXCLUDED.category_name,
-            metadata      = catalog_variants.metadata || EXCLUDED.metadata
-        `;
-      }
-
-      // 5. Remove da fila — foi para o catálogo
-      await sql`
-        DELETE FROM tmdb_pending
-        WHERE tmdb_id = ${pendente.tmdb_id} AND media_type = ${pendente.media_type}
-      `;
-
-      resultados.push({
-        tmdb_id: pendente.tmdb_id,
-        status: 'inserido',
-        item_id: item.id,
-        fontes: busca.fontes.length,
-      });
-    } catch (err) {
-      console.error('process-pending:', pendente.tmdb_id, err);
-      // Erro no INSERT/UPDATE: NÃO marca last_try_at (tenta de novo no próximo ciclo)
-      resultados.push({
-        tmdb_id: pendente.tmdb_id,
-        status: 'erro',
-        error: String(err?.message || err).slice(0, 200),
-      });
-    }
+    resultados.push(await processOnePending({ sql, pendente, fetcher: req.selfFetch }));
   }
 
   return res.status(200).json({
