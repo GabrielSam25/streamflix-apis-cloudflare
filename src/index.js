@@ -14,6 +14,7 @@ import processPendingHandler from './handlers/process-pending.js';
 import adminRecentHandler from './handlers/admin-recent.js';
 import novosHandler from './handlers/novos.js';
 import adminEnqueueHandler from './handlers/admin-enqueue.js';
+import adminPendingHandler from './handlers/admin-pending.js';
 import pushSubscribeHandler from './handlers/push-subscribe.js';
 
 const ROUTES = {
@@ -25,6 +26,7 @@ const ROUTES = {
   '/api/admin-recent': adminRecentHandler,
   '/api/novos': novosHandler,
   '/api/admin-enqueue': adminEnqueueHandler,
+  '/api/admin-pending': adminPendingHandler,
   '/api/push-subscribe': pushSubscribeHandler,
 };
 
@@ -56,12 +58,12 @@ async function handleApi(request, env, ctx) {
       })
     );
   }
-  // process-pending chama o /api/extract do próprio Worker; sem isso ele
-  // chamaria a URL antiga da Vercel (ver o patch em handlers/process-pending.js).
-  // Precedência: FONTES_API_BASE (essencial no cron, que não tem origem de
-  // pedido) e, sem ela, a origem do pedido HTTP.
+  // process-pending e admin-pending chamam o /api/extract do próprio Worker;
+  // sem isso ele chamaria a URL antiga da Vercel (ver o patch em
+  // handlers/process-pending.js). Precedência: FONTES_API_BASE (essencial no
+  // cron, que não tem origem de pedido) e, sem ela, a origem do pedido HTTP.
   const extra =
-    handler === processPendingHandler
+    handler === processPendingHandler || handler === adminPendingHandler
       ? { fontesBase: env.FONTES_API_BASE || url.origin, selfFetch: env.SELF }
       : {};
   const response = await invokeHandler(handler, request, env, ctx, extra);
