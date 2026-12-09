@@ -964,6 +964,30 @@ function syncManualSelection() {
 });
 $('#srcType').addEventListener('change', () => { if (selected && selected._manual) syncManualSelection(); });
 
+/* Detecta o tipo (filme/serie) pelo TMDB quando o usuario digita o ID manualmente.
+   Sem isso o tipo ficava no padrao "Filme" e uma serie (ex.: Rauls 336108) voltava
+   0 fontes porque o extract procurava um filme que nao existe. */
+let tmdbTipoTimer = null;
+let tmdbTipoLast = '';
+$('#manualTmdb').addEventListener('input', () => {
+  const tmdb = $('#manualTmdb').value.trim();
+  clearTimeout(tmdbTipoTimer);
+  if (!/^\d+$/.test(tmdb) || tmdb === tmdbTipoLast) return;
+  tmdbTipoTimer = setTimeout(async () => {
+    tmdbTipoLast = tmdb;
+    try {
+      const { ok, data } = await fetchJson(`/api/tmdb-tipo?tmdb=${encodeURIComponent(tmdb)}`);
+      if (!ok || !data || !data.ok) return;
+      if ($('#manualTmdb').value.trim() !== tmdb) return; // o usuario ja digitou outro
+      const type = data.media_type === 'series' ? 'series' : 'movie';
+      $('#srcType').value = type;
+      if (!$('#manualTitle').value.trim() && data.title) $('#manualTitle').value = data.title;
+      if (!$('#manualYear').value.trim() && data.year) $('#manualYear').value = String(data.year);
+      syncManualSelection();
+    } catch { /* mantem o tipo manual */ }
+  }, 500);
+});
+
 /* ---------- 2d/2e/2f. Buscar fontes no /api/extract ---------- */
 function extractParams() {
   const params = new URLSearchParams();
