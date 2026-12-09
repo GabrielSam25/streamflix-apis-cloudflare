@@ -1873,12 +1873,13 @@ async function getVaiquecolSources(tmdb, type, season, episode, diag = {}) {
 }
 
 // ============ POBREFLIX (pobreflixtv.now -> plenoflu -> vaiquecol) ============
-// Fluxo: pobreflix (episodio) -> plenoflu /tvshow/{tmdb}/{T}/{E} -> /api -> vaiquecol
-// embed2/{tmdb}-{T}-{E} -> token `data` -> /player/index.php?data={token}&do=getVideo
-// -> master HLS + legendas (tracks). O embed do vaiquecol segue o padrao
-// embed2/{tmdb}-{T}-{E}, entao o /api e tentado primeiro (retorna o embed oficial)
-// e, se nao devolver nada, a URL e montada direto. Retorna subtitles (legenda)
-// junto com a fonte; finalizeFonte repassa o campo.
+// Fluxo (otimizado): monta o embed do vaiquecol direto (embed2/{tmdb}-{T}-{E})
+// -> token `data` -> POST /player/index.php?data={token}&do=getVideo -> master HLS + legendas.
+// A pagina /tvshow/ do plenoflu e o /api dao 404 em praticamente todos os titulos,
+// e o GET do getVideo devolve HTML (nao JSON) — por isso esses passos foram cortados:
+// eles custavam 2-3 requisicoes sequenciais e o provedor nao cabia na janela early (6s)
+// quando rodava junto com todos os provedores, entao o Rauls nao aparecia no admin.
+// Retorna subtitles (legenda) junto com a fonte; finalizeFonte repassa o campo.
 const POBREFLIX_VAIQUECOL_BASE = (process.env.POBREFLIX_VAIQUECOL_BASE || 'https://vaiquecol.com').replace(/\/$/, '');
 
 async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
@@ -1887,64 +1888,18 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
   if (!isTv) { diag.status = 'so_serie'; return []; }
   if (!season || !episode) { diag.status = 'sem_temporada_episodio'; return []; }
 
-  const plenofluPage = `${PLENOFLU_BASE}/tvshow/${tmdb}/${season}/${episode}`;
-  const directEmbed = `${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${season}-${episode}`;
+  // OTIMIZADO p/ caber na janela early (6s) quando roda junto com todos os provedores:
+  // a pagina /tvshow/ do plenoflu e o /api dao 404 em praticamente todos os titulos
+  // (o vaiquecol existente morre ai), e o GET do getVideo devolve HTML, nao JSON.
+  // O que funciona e montar o embed direto (padrao embed2/{tmdb}-{T}-{E}) e ir
+  // direto pro POST do getVideo. Isso corta 2-3 requisicoes sequenciais.
+  const embedUrl = `${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${season}-${episode}`;
+  diag.embed_url = embedUrl;
+  diag.embed_montado = true;
   let cookies = '';
-  let embedUrl = '';
 
   try {
-    // [1] GET pagina do plenoflu (sessao/cookies) — pode 404 p/ titulos novos; nao e fatal.
-    try {
-      const pageRes = await rfetch(plenofluPage, {
-        redirect: 'follow',
-        headers: {
-          'User-Agent': BROWSER_UA,
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-          'Referer': VAQUECOL_REFERER,
-        },
-      }, { directTimeoutMs: 10000 });
-      diag.plenoflu_status = pageRes.status;
-      cookies = mergeCookies(cookies, extractCookieHeader(pageRes));
-      if (pageRes.ok) {
-        const html = await pageRes.text();
-        const m = /https?:\/\/[a-z0-9.-]*vaiquecol\.com\/embed2\/[a-z0-9-]+/i.exec(html);
-        if (m) embedUrl = m[0];
-        diag.plenoflu_tem_embed = !!embedUrl;
-      }
-    } catch (e) { diag.plenoflu_erro = String(e?.message || e); }
-
-    // [2] GET /api do plenoflu (com a sessao) — retorna o embed final do vaiquecol.
-    if (!embedUrl) {
-      try {
-        const apiRes = await rfetch(`${PLENOFLU_BASE}/api`, {
-          redirect: 'follow',
-          headers: {
-            'User-Agent': BROWSER_UA,
-            'Accept': 'application/json, text/javascript, */*; q=0.01',
-            'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-            'Referer': plenofluPage,
-            ...(cookies ? { 'Cookie': cookies } : {}),
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-        }, { directTimeoutMs: 10000 });
-        diag.api_status = apiRes.status;
-        if (apiRes.ok) {
-          const text = await apiRes.text();
-          const m = /https?:\/\/[a-z0-9.-]*vaiquecol\.com\/embed2\/[a-z0-9-]+/i.exec(text);
-          if (m) embedUrl = m[0];
-        }
-      } catch (e) { diag.api_erro = String(e?.message || e); }
-    }
-
-    // [3] fallback: monta o embed direto do tmdb/T/E (padrao embed2/{tmdb}-{T}-{E})
-    if (!embedUrl) {
-      embedUrl = directEmbed;
-      diag.embed_montado = true;
-    }
-    diag.embed_url = embedUrl;
-
-    // [4] GET embed do vaiquecol -> extrai o token `data` (hash 32 hex)
+    // [1] GET embed do vaiquecol -> extrai o token `data` (hash 32 hex)
     const preferRelay = !!RELAY_URL;
     const fetchEmbed = async (targetUrl, ref, forceRelayFlag) => {
       const tracked = await rfetchTracked(targetUrl, {
@@ -1956,7 +1911,7 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
           'Referer': ref,
           ...(cookies ? { 'Cookie': cookies } : {}),
         },
-      }, { directTimeoutMs: 12000, forceRelay: forceRelayFlag });
+      }, { directTimeoutMs: 8000, forceRelay: forceRelayFlag });
       cookies = mergeCookies(cookies, extractCookieHeader(tracked.res));
       return tracked;
     };
@@ -1993,7 +1948,7 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
     const hashList = candidates.slice(0, VAQUECOL_MAX_HASHES);
     diag.tokens = hashList;
 
-    // [5] getVideo -> master HLS + legendas
+    // [2] getVideo (POST — o GET devolve HTML, o POST devolve o JSON) -> master HLS + legendas
     const embedOrigin = new URL(finalEmbedUrl).origin;
     let masterUrl = null;
     let subtitles = [];
@@ -2040,24 +1995,8 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
       return true;
     };
 
-    // GET primeiro (fluxo descrito), depois POST (padrao que o vaiquecol ja usa)
     const tryGetVideo = async (token, useForceRelay) => {
       const videoApi = `${embedOrigin}/player/index.php?data=${token}&do=getVideo`;
-      const gTracked = await rfetchTracked(videoApi, {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          'Accept': 'application/json, text/javascript, */*; q=0.01',
-          'Referer': finalEmbedUrl,
-          'X-Requested-With': 'XMLHttpRequest',
-          ...(cookies ? { 'Cookie': cookies } : {}),
-        },
-      }, { directTimeoutMs: 12000, forceRelay: useForceRelay });
-      if (gTracked.res.ok) {
-        const raw = await gTracked.res.text();
-        let j = null; try { j = JSON.parse(raw); } catch {}
-        if (j && parseGetVideo(j)) { diag.getVideo_via = gTracked.via; diag.getVideo_metodo = 'GET'; return true; }
-        lastPreview = raw.slice(0, 140);
-      } else lastPreview = `http_${gTracked.res.status}(${gTracked.via})`;
       const pTracked = await rfetchTracked(videoApi, {
         method: 'POST',
         headers: {
@@ -2070,7 +2009,7 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
           ...(cookies ? { 'Cookie': cookies } : {}),
         },
         body: `hash=${encodeURIComponent(token)}&r=${encodeURIComponent(finalEmbedUrl)}`,
-      }, { directTimeoutMs: 12000, forceRelay: useForceRelay });
+      }, { directTimeoutMs: 8000, forceRelay: useForceRelay });
       if (pTracked.res.ok) {
         const raw = await pTracked.res.text();
         let j = null; try { j = JSON.parse(raw); } catch {}
