@@ -215,6 +215,32 @@
   .status-running { background: #1e3a8a; color: #bfdbfe; }
   .status-other { background: var(--surface); color: var(--muted); }
 
+  /* ============ Fila (tmdb_pending) ============ */
+  .queue-wrap { overflow-x: auto; }
+  .queue-list { display: flex; flex-direction: column; gap: 10px; }
+  .queue-item {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+  .queue-item .q-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .queue-item .q-title { font-size: 14px; font-weight: 600; }
+  .queue-item .q-type {
+    font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px;
+    background: #1e3a8a; color: #bfdbfe;
+  }
+  .queue-item .q-type.series { background: #7c3aed; color: #fff; }
+  .queue-item .q-meta { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .queue-item .q-meta a { color: #60a5fa; text-decoration: none; }
+  .q-status { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+  .q-status.ok { background: var(--green-soft); color: #bbf7d0; }
+  .q-status.wait { background: #713f12; color: #fde68a; }
+  .q-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .q-result { font-size: 12px; margin-top: 8px; color: var(--muted); }
+  .q-result.ok { color: #86efac; }
+  .q-result.error { color: var(--red); }
+  .btn.danger { border-color: var(--red-soft); color: var(--red); }
+  .btn.danger:hover { background: #1a0b0b; }
+
   @media (max-width: 640px) {
     .topbar-inner { gap: 8px; }
     .secret-badge { margin-left: 0; }
@@ -236,6 +262,7 @@
 
 <nav class="tabs" aria-label="Seções do painel">
   <button class="tab-btn" id="tabBtnRecent" data-tab="recent" aria-selected="true">Últimos adicionados</button>
+  <button class="tab-btn" id="tabBtnQueue" data-tab="queue" aria-selected="false">Fila</button>
   <button class="tab-btn" id="tabBtnSources" data-tab="sources" aria-selected="false">Buscar fontes</button>
 </nav>
 
@@ -326,7 +353,7 @@
         <span class="hint" id="enqueueHint" style="margin:0">Enfileira este título para o process-pending testar as fontes.</span>
       </div>
       <div id="enqueueState" class="state" hidden style="margin-top:12px"></div>
-      <p class="hint" style="margin-top:10px">Fluxo: enfileirar → process-pending (até 4 por ciclo) → só entra no catálogo se o /api/extract achar pelo menos 1 fonte válida. Sem fonte, fica na fila e tenta de novo depois de 24h.</p>
+      <p class="hint" style="margin-top:10px">Fluxo: enfileirar → process-pending (1 por ciclo, a cada 15 min) → só entra no catálogo se o /api/extract achar pelo menos 1 fonte válida. Sem fonte, fica na fila e tenta de novo depois de 24h.</p>
     </div>
 
     <div class="panel">
@@ -346,6 +373,50 @@
         <h2 style="margin-top:20px">Diagnóstico por provedor</h2>
         <div id="diagWrap" style="overflow-x:auto"></div>
       </div>
+    </div>
+  </section>
+
+  <!-- ==================== ABA: FILA (tmdb_pending) ==================== -->
+  <section id="tab-queue" aria-labelledby="tabBtnQueue" hidden>
+    <div class="stats" id="queueStats" aria-live="polite">
+      <div class="stat-card"><div class="label">Na fila</div><div class="value" id="qStatTotal">—</div><div class="sub">séries e filmes aguardando</div></div>
+      <div class="stat-card"><div class="label">Elegíveis agora</div><div class="value" id="qStatReady">—</div><div class="sub">entram no próximo ciclo</div></div>
+      <div class="stat-card"><div class="label">Aguardando retry</div><div class="value" id="qStatWaiting">—</div><div class="sub">sem fonte na última tentativa</div></div>
+      <div class="stat-card"><div class="label">Filmes · Séries</div><div class="value" id="qStatTypes">—</div><div class="sub">na fila</div></div>
+    </div>
+
+    <div class="panel">
+      <h2>Processamento da fila</h2>
+      <p class="hint">O process-pending roda sozinho a cada 15 min (1 item por ciclo). Use o botão para rodar um ciclo agora, sem esperar o cron.</p>
+      <div class="controls">
+        <button class="btn primary" id="runPending">Rodar process-pending agora</button>
+        <span class="hint" id="runPendingState" style="margin:0"></span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="controls">
+        <input id="qQueue" type="search" placeholder="Buscar título na fila…" aria-label="Buscar título na fila" autocomplete="off">
+        <select id="typeQueue" aria-label="Filtrar por tipo">
+          <option value="">Todos os tipos</option>
+          <option value="movie">Filmes</option>
+          <option value="series">Séries</option>
+        </select>
+        <select id="statusQueue" aria-label="Filtrar por situação">
+          <option value="">Todas as situações</option>
+          <option value="elegivel">Elegível agora</option>
+          <option value="aguardando">Aguardando retry</option>
+        </select>
+        <button class="btn primary" id="reloadQueue">Atualizar</button>
+      </div>
+    </div>
+
+    <div id="queueList" class="queue-list"></div>
+    <div id="queueState" class="state">Carregando…</div>
+    <div class="pagination">
+      <button class="btn" id="qPrev">← Anterior</button>
+      <span class="page-info" id="qPageInfo"></span>
+      <button class="btn" id="qNext">Próximo →</button>
     </div>
   </section>
 
@@ -401,7 +472,9 @@ function showState(el, text, kind) {
 function switchTab(name) {
   $$('.tab-btn').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === name)));
   $('#tab-recent').hidden = name !== 'recent';
+  $('#tab-queue').hidden = name !== 'queue';
   $('#tab-sources').hidden = name !== 'sources';
+  if (name === 'queue') loadQueue();
 }
 $$('.tab-btn').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
@@ -521,6 +594,198 @@ $('#prev').addEventListener('click', () => { if (offset > 0) { offset = Math.max
 $('#next').addEventListener('click', () => { if (offset + limit < total) { offset += limit; loadRecent(); } });
 
 loadRecent();
+
+/* ================================================================
+   ABA — Fila (tmdb_pending)
+   Lista o que está aguardando entrar no catálogo e deixa o admin
+   verificar/processar/remover item por item.
+   ================================================================ */
+const queueList = $('#queueList');
+const queueStateEl = $('#queueState');
+let qLimit = 60;
+let qOffset = 0;
+let qTotal = 0;
+
+function queueStatusBadge(item) {
+  return item.elegivel
+    ? '<span class="q-status ok">Elegível agora</span>'
+    : `<span class="q-status wait">Aguardando retry${item.proxima_tentativa ? ' · ' + esc(fmtDate(item.proxima_tentativa)) : ''}</span>`;
+}
+
+function queueItem(item) {
+  const el = document.createElement('div');
+  el.className = 'queue-item';
+  const isMovie = item.media_type === 'movie';
+  el.innerHTML = `
+    <div class="q-head">
+      <span class="q-type${isMovie ? '' : ' series'}">${isMovie ? 'FILME' : 'SÉRIE'}</span>
+      <span class="q-title">${esc(item.title || '—')}</span>
+      <span>${esc(item.year || '')}</span>
+      ${queueStatusBadge(item)}
+    </div>
+    <div class="q-meta">
+      <span>TMDB <a href="${escAttr(item.link_tmdb)}" target="_blank" rel="noopener">${esc(item.tmdb_id)}</a></span>
+      <span>${esc(item.tries || 0)} tentativa${(item.tries || 0) === 1 ? '' : 's'}</span>
+      <span>última tentativa: ${esc(item.last_try_at && item.last_try_at !== '2000-01-01T00:00:00.000Z' ? fmtDate(item.last_try_at) : 'nunca')}</span>
+    </div>
+    <div class="q-actions">
+      <button class="btn small" data-act="verify">Verificar fontes</button>
+      <button class="btn small primary" data-act="process">Processar agora</button>
+      <button class="btn small" data-act="retry">Tentar de novo</button>
+      <button class="btn small danger" data-act="remove">Remover da fila</button>
+    </div>
+    <div class="q-result" hidden></div>
+  `;
+  const resultEl = el.querySelector('.q-result');
+  el.querySelectorAll('[data-act]').forEach((btn) => {
+    btn.addEventListener('click', () => queueAction(item, btn.dataset.act, btn, resultEl));
+  });
+  return el;
+}
+
+async function queueAction(item, action, btn, resultEl) {
+  const labels = { verify: 'Verificando…', process: 'Processando…', retry: 'Liberando…', remove: 'Removendo…' };
+  btn.disabled = true;
+  resultEl.hidden = false;
+  resultEl.className = 'q-result';
+  resultEl.textContent = labels[action] || 'Aguarde…';
+  try {
+    const params = new URLSearchParams({ secret: SECRET });
+    const r = await fetch(`/api/admin-pending?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, tmdb_id: item.tmdb_id, media_type: item.media_type }),
+    });
+    let data = null;
+    try { data = await r.json(); } catch (_) { /* corpo não-JSON */ }
+    if (!r.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || `HTTP ${r.status}`);
+    }
+    if (action === 'verify') {
+      if (data.status === 'tem_fonte') {
+        resultEl.className = 'q-result ok';
+        resultEl.textContent = `✓ ${data.fontes} fonte${data.fontes === 1 ? '' : 's'} encontrada${data.fontes === 1 ? '' : 's'}: ${(data.provedores || []).join(', ') || '—'}. Pode processar.`;
+      } else if (data.status === 'sem_fonte') {
+        resultEl.className = 'q-result error';
+        resultEl.textContent = '✗ Nenhuma fonte encontrada — vai continuar na fila (tenta de novo em 24h).';
+      } else {
+        resultEl.className = 'q-result error';
+        resultEl.textContent = `✗ Não foi possível verificar: ${data.error || 'API de fontes indisponível'}.`;
+      }
+    } else if (action === 'process') {
+      if (data.status === 'inserido') {
+        resultEl.className = 'q-result ok';
+        resultEl.textContent = `✓ Entrou no catálogo (${data.fontes} fonte${data.fontes === 1 ? '' : 's'}). Saiu da fila.`;
+        setTimeout(loadQueue, 800);
+      } else if (data.status === 'nao_encontrado') {
+        resultEl.className = 'q-result error';
+        resultEl.textContent = '✗ Sem fonte — continua na fila e tenta de novo em 24h.';
+        setTimeout(loadQueue, 800);
+      } else {
+        resultEl.className = 'q-result error';
+        resultEl.textContent = `✗ ${data.status || 'erro'}${data.error ? ': ' + data.error : ''}.`;
+      }
+    } else if (action === 'retry') {
+      resultEl.className = 'q-result ok';
+      resultEl.textContent = '✓ Liberado — entra no próximo ciclo do process-pending.';
+      setTimeout(loadQueue, 800);
+    } else if (action === 'remove') {
+      resultEl.className = 'q-result ok';
+      resultEl.textContent = '✓ Removido da fila.';
+      setTimeout(loadQueue, 800);
+    }
+  } catch (e) {
+    resultEl.className = 'q-result error';
+    resultEl.textContent = `Erro: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function updateQueuePagination() {
+  const page = qTotal ? Math.floor(qOffset / qLimit) + 1 : 0;
+  const pages = qTotal ? Math.ceil(qTotal / qLimit) : 0;
+  $('#qPageInfo').textContent = qTotal ? `Página ${page} de ${pages}` : '';
+  $('#qPrev').disabled = qOffset <= 0;
+  $('#qNext').disabled = qOffset + qLimit >= qTotal;
+}
+
+async function loadQueue() {
+  showState(queueStateEl, 'Carregando…');
+  queueList.innerHTML = '';
+  const params = new URLSearchParams({ secret: SECRET, limit: String(qLimit), offset: String(qOffset) });
+  const q = $('#qQueue').value.trim();
+  const type = $('#typeQueue').value;
+  const status = $('#statusQueue').value;
+  if (q) params.set('q', q);
+  if (type) params.set('type', type);
+  if (status) params.set('status', status);
+
+  try {
+    const { ok, status: httpStatus, data } = await fetchJson(`/api/admin-pending?${params.toString()}`);
+    if (!ok || !data || !data.ok) {
+      const msg = (data && data.error) || `HTTP ${httpStatus}`;
+      throw new Error(msg + (httpStatus === 401 ? ' (HTTP 401) — confira o ?secret= na URL.' : ''));
+    }
+    qTotal = Number(data.total || 0);
+    const resumo = data.resumo || {};
+    $('#qStatTotal').textContent = String(resumo.total || 0);
+    $('#qStatReady').textContent = String(resumo.elegiveis || 0);
+    $('#qStatWaiting').textContent = String(resumo.aguardando || 0);
+    $('#qStatTypes').textContent = `${resumo.filmes || 0} · ${resumo.series || 0}`;
+    updateQueuePagination();
+
+    if (!data.itens || !data.itens.length) {
+      showState(queueStateEl, 'Fila vazia com esses filtros — nada aguardando.');
+      return;
+    }
+    showState(queueStateEl, '');
+    for (const item of data.itens) queueList.appendChild(queueItem(item));
+  } catch (e) {
+    $('#qStatTotal').textContent = '—';
+    $('#qStatReady').textContent = '—';
+    $('#qStatWaiting').textContent = '—';
+    $('#qStatTypes').textContent = '—';
+    updateQueuePagination();
+    showState(queueStateEl, `Erro: ${e.message}`, 'error');
+  }
+}
+
+$('#reloadQueue').addEventListener('click', () => { qOffset = 0; loadQueue(); });
+$('#qQueue').addEventListener('input', () => {
+  clearTimeout(window._queueTimer);
+  window._queueTimer = setTimeout(() => { qOffset = 0; loadQueue(); }, 300);
+});
+$('#typeQueue').addEventListener('change', () => { qOffset = 0; loadQueue(); });
+$('#statusQueue').addEventListener('change', () => { qOffset = 0; loadQueue(); });
+$('#qPrev').addEventListener('click', () => { if (qOffset > 0) { qOffset = Math.max(0, qOffset - qLimit); loadQueue(); } });
+$('#qNext').addEventListener('click', () => { if (qOffset + qLimit < qTotal) { qOffset += qLimit; loadQueue(); } });
+
+/* ---------- Rodar process-pending agora (ciclo manual) ---------- */
+$('#runPending').addEventListener('click', async () => {
+  const btn = $('#runPending');
+  const state = $('#runPendingState');
+  btn.disabled = true;
+  state.textContent = 'Rodando um ciclo… (pode levar até ~25 s)';
+  try {
+    const r = await fetch('/api/process-pending', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${SECRET}` },
+    });
+    let data = null;
+    try { data = await r.json(); } catch (_) { /* corpo não-JSON */ }
+    if (!r.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || `HTTP ${r.status}`);
+    }
+    const res = (data.resultados || []).map((x) => `${x.tmdb_id}: ${x.status}`).join(' · ') || 'nenhum item elegível';
+    state.textContent = `✓ Ciclo feito — ${data.processados || 0} processado(s): ${res}.`;
+    loadQueue();
+  } catch (e) {
+    state.textContent = `Erro: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 /* ================================================================
    ABA 2 — Buscar fontes
