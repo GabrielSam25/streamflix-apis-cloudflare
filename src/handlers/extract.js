@@ -2003,6 +2003,18 @@ async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
     const parseGetVideo = (vData) => {
       if (!vData || typeof vData !== 'object') return false;
       diag.getVideo_keys = Object.keys(vData);
+      // inspeciona os campos que podem carregar legenda (hls/downloadLinks/attachmentLinks)
+      const previewField = (v) => {
+        if (v == null) return null;
+        if (typeof v === 'string') return v.slice(0, 120);
+        if (typeof v === 'boolean' || typeof v === 'number') return v;
+        if (Array.isArray(v)) return v.slice(0, 3).map((x) => (typeof x === 'string' ? x.slice(0, 120) : JSON.stringify(x).slice(0, 120)));
+        if (typeof v === 'object') return JSON.stringify(v).slice(0, 300);
+        return String(v).slice(0, 120);
+      };
+      diag.getVideo_hls = previewField(vData.hls);
+      diag.getVideo_downloadLinks = previewField(vData.downloadLinks);
+      diag.getVideo_attachmentLinks = previewField(vData.attachmentLinks);
       let src = null;
       const s = vData.sources ?? vData.source ?? vData.securedLink ?? vData.videoSource ?? null;
       if (typeof s === 'string' && /^https?:\/\//i.test(s)) src = s;
