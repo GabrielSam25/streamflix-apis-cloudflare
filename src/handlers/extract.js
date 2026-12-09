@@ -37,6 +37,7 @@ const PROVIDER_DEADLINE_DEFAULTS = {
   cineveo: 10000,
   veyra: 10000,
   vaiquecol: 12000,
+  pobreflix: 12000,
   stremio: 12000,
 };
 function parseDeadlineOverrides(raw) {
@@ -62,7 +63,7 @@ const CACHEABLE = new Set(['oneplayer', 'saimo', 'watchplay', 'painel', 'redefli
 const GROUPS = {
   a: ['saimo', 'watchplay', 'painel'],
   b: ['redeflix', 'dioney'],
-  c: ['vaiquecol'],
+  c: ['vaiquecol', 'pobreflix'],
   d: ['cineveo', 'veyra'],
   e: ['novelas', 'brflix'],
   f: ['x2k', 'nixplay', 'hypetv'],
@@ -276,6 +277,7 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
     ...(fonte.forceRelay ? { forceRelay: true } : {}),
     ...(fonte.trusted ? { trusted: true } : {}),
     ...(fonte.noProxy ? { noProxy: true } : {}),
+    ...(fonte.subtitles ? { subtitles: fonte.subtitles } : {}),
   };
 }
 
@@ -1870,6 +1872,241 @@ async function getVaiquecolSources(tmdb, type, season, episode, diag = {}) {
   }
 }
 
+// ============ POBREFLIX (pobreflixtv.now -> plenoflu -> vaiquecol) ============
+// Fluxo: pobreflix (episodio) -> plenoflu /tvshow/{tmdb}/{T}/{E} -> /api -> vaiquecol
+// embed2/{tmdb}-{T}-{E} -> token `data` -> /player/index.php?data={token}&do=getVideo
+// -> master HLS + legendas (tracks). O embed do vaiquecol segue o padrao
+// embed2/{tmdb}-{T}-{E}, entao o /api e tentado primeiro (retorna o embed oficial)
+// e, se nao devolver nada, a URL e montada direto. Retorna subtitles (legenda)
+// junto com a fonte; finalizeFonte repassa o campo.
+const POBREFLIX_VAIQUECOL_BASE = (process.env.POBREFLIX_VAIQUECOL_BASE || 'https://vaiquecol.com').replace(/\/$/, '');
+
+async function getPobreflixSources(tmdb, type, season, episode, diag = {}) {
+  if (!tmdb) { diag.status = 'sem_tmdb'; return []; }
+  const isTv = type === 'tv' || type === 'series';
+  if (!isTv) { diag.status = 'so_serie'; return []; }
+  if (!season || !episode) { diag.status = 'sem_temporada_episodio'; return []; }
+
+  const plenofluPage = `${PLENOFLU_BASE}/tvshow/${tmdb}/${season}/${episode}`;
+  const directEmbed = `${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${season}-${episode}`;
+  let cookies = '';
+  let embedUrl = '';
+
+  try {
+    // [1] GET pagina do plenoflu (sessao/cookies) — pode 404 p/ titulos novos; nao e fatal.
+    try {
+      const pageRes = await rfetch(plenofluPage, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+          'Referer': VAQUECOL_REFERER,
+        },
+      }, { directTimeoutMs: 10000 });
+      diag.plenoflu_status = pageRes.status;
+      cookies = mergeCookies(cookies, extractCookieHeader(pageRes));
+      if (pageRes.ok) {
+        const html = await pageRes.text();
+        const m = /https?:\/\/[a-z0-9.-]*vaiquecol\.com\/embed2\/[a-z0-9-]+/i.exec(html);
+        if (m) embedUrl = m[0];
+        diag.plenoflu_tem_embed = !!embedUrl;
+      }
+    } catch (e) { diag.plenoflu_erro = String(e?.message || e); }
+
+    // [2] GET /api do plenoflu (com a sessao) — retorna o embed final do vaiquecol.
+    if (!embedUrl) {
+      try {
+        const apiRes = await rfetch(`${PLENOFLU_BASE}/api`, {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            'Accept': 'application/json, text/javascript, */*; q=0.01',
+            'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+            'Referer': plenofluPage,
+            ...(cookies ? { 'Cookie': cookies } : {}),
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        }, { directTimeoutMs: 10000 });
+        diag.api_status = apiRes.status;
+        if (apiRes.ok) {
+          const text = await apiRes.text();
+          const m = /https?:\/\/[a-z0-9.-]*vaiquecol\.com\/embed2\/[a-z0-9-]+/i.exec(text);
+          if (m) embedUrl = m[0];
+        }
+      } catch (e) { diag.api_erro = String(e?.message || e); }
+    }
+
+    // [3] fallback: monta o embed direto do tmdb/T/E (padrao embed2/{tmdb}-{T}-{E})
+    if (!embedUrl) {
+      embedUrl = directEmbed;
+      diag.embed_montado = true;
+    }
+    diag.embed_url = embedUrl;
+
+    // [4] GET embed do vaiquecol -> extrai o token `data` (hash 32 hex)
+    const preferRelay = !!RELAY_URL;
+    const fetchEmbed = async (targetUrl, ref, forceRelayFlag) => {
+      const tracked = await rfetchTracked(targetUrl, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+          'Referer': ref,
+          ...(cookies ? { 'Cookie': cookies } : {}),
+        },
+      }, { directTimeoutMs: 12000, forceRelay: forceRelayFlag });
+      cookies = mergeCookies(cookies, extractCookieHeader(tracked.res));
+      return tracked;
+    };
+
+    let embedTracked = await fetchEmbed(embedUrl, `${PLENOFLU_BASE}/`, preferRelay);
+    if (!embedTracked.res.ok && preferRelay) {
+      cookies = '';
+      embedTracked = await fetchEmbed(embedUrl, `${PLENOFLU_BASE}/`, false);
+    }
+    diag.embed_via = embedTracked.via;
+    if (!embedTracked.res.ok) { diag.status = `embed_${embedTracked.res.status}`; return []; }
+    let embedHtml = await embedTracked.res.text();
+    let finalEmbedUrl = embedTracked.res.url && !embedTracked.res.url.startsWith(RELAY_URL || '___')
+      ? embedTracked.res.url
+      : embedUrl;
+    diag.embed_final_url = finalEmbedUrl;
+
+    let { candidates } = collectVaiquecolHashes(embedHtml, finalEmbedUrl);
+    if (!candidates.length) {
+      const iframeMatch = /<iframe[^>]+src=["']([^"']+)["']/i.exec(embedHtml);
+      if (iframeMatch?.[1]) {
+        const innerUrl = iframeMatch[1].startsWith('http') ? iframeMatch[1] : new URL(iframeMatch[1], finalEmbedUrl).toString();
+        diag.inner_iframe = innerUrl;
+        const innerTracked = await fetchEmbed(innerUrl, finalEmbedUrl, embedTracked.via === 'relay');
+        if (innerTracked.res.ok) {
+          embedHtml = await innerTracked.res.text();
+          finalEmbedUrl = innerTracked.res.url && !innerTracked.res.url.startsWith(RELAY_URL || '___') ? innerTracked.res.url : innerUrl;
+          candidates = collectVaiquecolHashes(embedHtml, finalEmbedUrl).candidates;
+        }
+      }
+    }
+    if (!candidates.length) { diag.status = 'sem_token'; return []; }
+    const token = candidates[0];
+    diag.token = token;
+
+    // [5] getVideo -> master HLS + legendas
+    const embedOrigin = new URL(finalEmbedUrl).origin;
+    const videoApi = `${embedOrigin}/player/index.php?data=${token}&do=getVideo`;
+    let masterUrl = null;
+    let subtitles = [];
+    let lastPreview = '';
+
+    const parseGetVideo = (vData) => {
+      if (!vData || typeof vData !== 'object') return false;
+      let src = null;
+      const s = vData.sources ?? vData.source ?? vData.securedLink ?? vData.videoSource ?? null;
+      if (typeof s === 'string' && /^https?:\/\//i.test(s)) src = s;
+      else if (Array.isArray(s)) {
+        for (const it of s) {
+          const u = typeof it === 'string' ? it : (it?.file || it?.url || it?.src || '');
+          if (/^https?:\/\//i.test(u)) { src = u; break; }
+        }
+      } else if (s && typeof s === 'object') {
+        const u = s.file || s.url || s.src || '';
+        if (/^https?:\/\//i.test(u)) src = u;
+      }
+      if (!src) return false;
+      masterUrl = src;
+      const tr = vData.tracks ?? vData.subtitles ?? vData.captions ?? [];
+      if (Array.isArray(tr)) {
+        const LANG_LABEL_MAP = { 'português': 'por', 'portugues': 'por', 'pt-br': 'por', 'pt': 'por', 'english': 'eng', 'inglês': 'eng', 'ingles': 'eng', 'español': 'spa', 'espanhol': 'spa', 'spanish': 'spa', 'français': 'fra', 'frances': 'fra', 'french': 'fra' };
+        subtitles = tr.map((t) => {
+          const url = typeof t === 'string' ? t : (t?.file || t?.url || t?.src || '');
+          if (!/^https?:\/\//i.test(url)) return null;
+          let lang = '';
+          const rawLang = typeof t === 'object' ? (t?.lang || t?.language || '') : '';
+          if (rawLang && /^[a-z]{2,3}(-[a-z]{2})?$/i.test(String(rawLang))) lang = String(rawLang).toLowerCase();
+          if (!lang) {
+            const m = /subtitle_([a-z]{2,3})\.vtt/i.exec(url);
+            if (m) lang = m[1].toLowerCase();
+          }
+          if (!lang) {
+            const lab = String(typeof t === 'object' ? (t?.label || '') : '').toLowerCase().trim();
+            if (LANG_LABEL_MAP[lab]) lang = LANG_LABEL_MAP[lab];
+          }
+          const label = typeof t === 'object' ? (t?.label || lang || 'Legenda') : (lang || 'Legenda');
+          return { label, lang, url };
+        }).filter(Boolean);
+      }
+      return true;
+    };
+
+    // GET primeiro (fluxo descrito), depois POST (padrao que o vaiquecol ja usa)
+    const tryGetVideo = async (useForceRelay) => {
+      const gTracked = await rfetchTracked(videoApi, {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept': 'application/json, text/javascript, */*; q=0.01',
+          'Referer': finalEmbedUrl,
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(cookies ? { 'Cookie': cookies } : {}),
+        },
+      }, { directTimeoutMs: 12000, forceRelay: useForceRelay });
+      if (gTracked.res.ok) {
+        const raw = await gTracked.res.text();
+        let j = null; try { j = JSON.parse(raw); } catch {}
+        if (j && parseGetVideo(j)) { diag.getVideo_via = gTracked.via; diag.getVideo_metodo = 'GET'; return true; }
+        lastPreview = raw.slice(0, 140);
+      } else lastPreview = `http_${gTracked.res.status}(${gTracked.via})`;
+      const pTracked = await rfetchTracked(videoApi, {
+        method: 'POST',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'Accept': 'application/json, text/javascript, */*; q=0.01',
+          'Origin': embedOrigin,
+          'Referer': finalEmbedUrl,
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(cookies ? { 'Cookie': cookies } : {}),
+        },
+        body: `hash=${encodeURIComponent(token)}&r=${encodeURIComponent(finalEmbedUrl)}`,
+      }, { directTimeoutMs: 12000, forceRelay: useForceRelay });
+      if (pTracked.res.ok) {
+        const raw = await pTracked.res.text();
+        let j = null; try { j = JSON.parse(raw); } catch {}
+        if (j && parseGetVideo(j)) { diag.getVideo_via = pTracked.via; diag.getVideo_metodo = 'POST'; return true; }
+        lastPreview = raw.slice(0, 140);
+      } else lastPreview = `http_${pTracked.res.status}(${pTracked.via})`;
+      return false;
+    };
+
+    let ok = await tryGetVideo(preferRelay);
+    if (!ok && preferRelay) ok = await tryGetVideo(false);
+    if (!ok || !masterUrl) {
+      diag.status = 'getVideo_sem_fonte';
+      if (lastPreview) diag.raw_preview = lastPreview;
+      return [];
+    }
+
+    diag.status = 'sucesso';
+    return [{
+      name: `Pobreflix ${season}x${episode} 1080p DUB [HLS]`,
+      provider: 'Pobreflix',
+      url: masterUrl,
+      quality: '1080p',
+      dub: true,
+      kind: 'hls',
+      trusted: true,
+      referer: `${embedOrigin}/`,
+      userAgent: BROWSER_UA,
+      forceRelay: diag.getVideo_via === 'relay',
+      ...(subtitles.length ? { subtitles } : {}),
+    }];
+  } catch (err) {
+    diag.status = 'erro';
+    diag.error = String(err?.message || err);
+    return [];
+  }
+}
+
 // ============ CINEVEO (cineveo.cfd) ============
 const CINEVEO_BASE = (process.env.CINEVEO_BASE || 'https://cineveo.cfd').replace(/\/$/, '');
 const CINEVEO_REFERER = (process.env.CINEVEO_REFERER || 'https://cineveo.cfd/').trim();
@@ -2366,6 +2603,7 @@ export default async function handler(req, res) {
     const dioneyDiag = {}, watchDiag = {}, x2kDiag = {}, nixDiag = {}, hypeTvDiag = {};
     const stremioDiag = {}, saimoDiag = {}, brflixDiag = {};
     const vaiquecolDiag = {};
+    const pobreflixDiag = {};
     const cineveoDiag = {};
     const veyraDiag = {};
     const redecanaisDiag = {};
@@ -2411,6 +2649,8 @@ export default async function handler(req, res) {
       },
 
       vaiquecol: () => getVaiquecolSources(tmdb, type, season, episode, vaiquecolDiag),
+
+      pobreflix: () => getPobreflixSources(tmdb, type, season, episode, pobreflixDiag),
 
       cineveo: () => getCineveoSources(media, season, episode, cineveoDiag),
 
@@ -2525,7 +2765,7 @@ export default async function handler(req, res) {
     }
 
     // ---- junta na mesma ordem do código original ----
-    const ORDER = ['veyra', 'vaiquecol', 'cineveo', 'redecanais', 'novelas', 'redeflix', 'dioney', 'watchplay', 'x2k', 'nixplay', 'hypetv', 'saimo', 'brflix', 'painel', 'oneplayer'];
+    const ORDER = ['veyra', 'vaiquecol', 'pobreflix', 'cineveo', 'redecanais', 'novelas', 'redeflix', 'dioney', 'watchplay', 'x2k', 'nixplay', 'hypetv', 'saimo', 'brflix', 'painel', 'oneplayer'];
     const directServers = [];
 
     for (const name of ORDER) {
@@ -2629,6 +2869,7 @@ export default async function handler(req, res) {
           hypetv: hypeTvDiag,
           saimo: saimoDiag,
           vaiquecol: vaiquecolDiag,
+          pobreflix: pobreflixDiag,
           cineveo: cineveoDiag,
           veyra: veyraDiag,
           redecanais: redecanaisDiag,
