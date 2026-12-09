@@ -16,6 +16,7 @@ import novosHandler from './handlers/novos.js';
 import adminEnqueueHandler from './handlers/admin-enqueue.js';
 import adminPendingHandler from './handlers/admin-pending.js';
 import pushSubscribeHandler from './handlers/push-subscribe.js';
+import tmdbTipoHandler from './handlers/tmdb-tipo.js';
 
 const ROUTES = {
   '/api/extract': extractHandler,
@@ -28,6 +29,7 @@ const ROUTES = {
   '/api/admin-enqueue': adminEnqueueHandler,
   '/api/admin-pending': adminPendingHandler,
   '/api/push-subscribe': pushSubscribeHandler,
+  '/api/tmdb-tipo': tmdbTipoHandler,
 };
 
 // Headers CORS do vercel.json original — garantidos em toda resposta /api/*
