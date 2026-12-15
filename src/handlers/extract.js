@@ -658,63 +658,37 @@ async function getWatchPlaySource(tmdb, type, season, episode, diag = {}) {
   if (!tmdb) { diag.status = 'sem_tmdb'; return null; }
   const isMovie = type === 'movie';
   const attempts = isMovie
-    ? [
-        { base: 'https://v2.watchplay.shop', path: `/filme/${tmdb}` },
-        { base: 'https://v1.watchplay.shop', path: `/filme/${tmdb}` },
-        { base: 'https://v2.watchplay.shop', path: `/movie/${tmdb}` },
-      ]
-    : [
-        { base: 'https://v2.watchplay.shop', path: `/serie/${tmdb}/${season}/${episode}` },
-        { base: 'https://v2.watchplay.shop', path: `/tvshow/${tmdb}/${season}/${episode}` },
-        { base: 'https://v1.watchplay.shop', path: `/serie/${tmdb}/${season}/${episode}` },
-      ];
+    ? [['https://v1.watchplay.shop', `/movie/${tmdb}`], ['https://v2.watchplay.shop', `/filme/${tmdb}`], ['https://v1.watchplay.shop', `/filme/${tmdb}`]]
+    : [['https://v1.watchplay.shop', `/tvshow/${tmdb}/${season}/${episode}`], ['https://v2.watchplay.shop', `/serie/${tmdb}/${season}/${episode}`], ['https://v1.watchplay.shop', `/serie/${tmdb}/${season}/${episode}`]];
 
-  const tried = [];
-  for (const { base, path } of attempts) {
-    const pageUrl = `${base}${path}`;
+  // Paralelo: primeira pagina que responder com HLS valido vence.
+  // Sequencial + exigir .m3u8 no HTML descartava fonte e queimava subrequests.
+  const results = await Promise.all(attempts.map(async ([base, path]) => {
     try {
-      const r = await rfetch(pageUrl, {
+      const r = await rfetch(`${base}${path}`, {
         redirect: 'follow',
-        headers: {
-          'User-Agent': BROWSER_UA,
-          Accept: 'text/html,*/*;q=0.8',
-          Referer: 'https://seuseriado.pages.dev/',
-        },
+        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html,*/*;q=0.8', Referer: 'https://seuseriado.pages.dev/' },
       }, { directTimeoutMs: 7000 });
-      tried.push({ page: pageUrl, status: r.status });
-      if (!r.ok) continue;
-
-      const html = await r.text();
-      if (!/\.m3u8/i.test(html) && !/file\s*[:=]/i.test(html)) {
-        tried[tried.length - 1].reason = 'sem_hls_no_html';
-        continue;
-      }
-
-      diag.status = 'pagina_encontrada';
-      diag.page_url = pageUrl;
-      diag.via = 'proxy-resolve';
-      return {
-        name: `WatchPlay ${isMovie ? '1080p' : `${season}x${episode} `}DUB`,
-        provider: 'WatchPlay',
-        url: pageUrl,
-        quality: '1080p',
-        dub: true,
-        kind: 'hls',
-        trusted: true,
-        referer: `${base}/`,
-        origin: base,
-        userAgent: BROWSER_UA,
-        resolvePage: true,
-      };
-    } catch (e) {
-      tried.push({ page: pageUrl, error: String(e?.message || e).slice(0, 80) });
+      if (!r.ok) return null;
+      return extractHls(await r.text());
+    } catch {
+      return null;
     }
-  }
+  }));
 
-  diag.status = 'sem_video';
-  diag.tried = tried;
-  return null;
+  const url = results.find(Boolean) || null;
+  diag.status = url ? 'stream_encontrado' : 'sem_video';
+  if (!url) return null;
+  return {
+    name: `WatchPlay ${isMovie ? '1080p' : `${season}x${episode} `}DUB`,
+    provider: 'WatchPlay',
+    url,
+    quality: '1080p',
+    dub: true,
+    kind: 'hls',
+  };
 }
+
 // ============ XTREAM (2K / NIX / HYPETV) ============
 const safeDecode = (v) => {
   if (typeof v !== 'string') return '';
@@ -966,49 +940,18 @@ async function getAddonJson(url, ua = STREMIO_UA, ms = 8000, headersExtra, optio
 }
 
 async function fetchAddon(url, ms) {
-  let result = await getAddonJson(url, STREMIO_UA, ms);
-  if (result.streams) {
-    return { ok: true, status: result.status, streams: result.streams, tried: [], via: result.via };
-  }
-
-  const tried = [`${result.shield ? 'shield' : 'direct'}@${result.via || 'unknown'}`];
-  if (result.shield) {
-    // Resposta 200 com HTML de bloqueio não aciona o fallback automático por status.
-    const viaRelay = await getAddonJson(url, STREMIO_UA, ms, null, { forceRelay: true });
-    tried.push(`${viaRelay.shield ? 'shield' : (viaRelay.error || 'retry')}@${viaRelay.via || 'unknown'}`);
-    if (viaRelay.streams) {
-      return { ok: true, status: viaRelay.status, streams: viaRelay.streams, tried, via: viaRelay.via };
-    }
-    if (!viaRelay.shield) result = viaRelay;
-
-    // Alguns serviços reconhecem o cliente Nuveio em vez do cabeçalho Stremio.
-    if (viaRelay.shield) {
-      const nuveio = await getAddonJson(url, 'Nuveio/1.0', ms);
-      tried.push(`${nuveio.shield ? 'shield' : (nuveio.error || 'retry')}@${nuveio.via || 'unknown'}:nuveio`);
-      if (nuveio.streams) {
-        return { ok: true, status: nuveio.status, streams: nuveio.streams, tried, via: nuveio.via };
-      }
-      if (nuveio.shield) {
-        const nuveioRelay = await getAddonJson(url, 'Nuveio/1.0', ms, null, { forceRelay: true });
-        tried.push(`${nuveioRelay.shield ? 'shield' : (nuveioRelay.error || 'retry')}@${nuveioRelay.via || 'unknown'}:nuveio-relay`);
-        if (nuveioRelay.streams) {
-          return { ok: true, status: nuveioRelay.status, streams: nuveioRelay.streams, tried, via: nuveioRelay.via };
-        }
-        result = nuveioRelay;
-      } else {
-        result = nuveio;
-      }
-    }
-  }
-
+  // Chamada unica. A cascata de retry (relay/UA alternativo) estourava o
+  // teto de subrequests do Worker e derrubava os outros provedores.
+  const r = await getAddonJson(url, STREMIO_UA, ms);
+  if (r.streams) return { ok: true, status: r.status, streams: r.streams, tried: [], via: r.via };
   return {
     ok: false,
-    status: result.status || 0,
+    status: r.status || 0,
     streams: [],
-    tried,
-    via: result.via,
-    shield: !!result.shield,
-    error: result.error,
+    tried: [`${r.shield ? 'shield' : 'direct'}@${r.via || 'unknown'}`],
+    via: r.via,
+    shield: !!r.shield,
+    error: r.error,
   };
 }
 function mapStream(s, providerName) {
