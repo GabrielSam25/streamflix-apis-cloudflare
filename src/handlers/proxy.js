@@ -195,6 +195,108 @@ function rewriteM3u8(text, baseUrl, proxyBase, opts) {
   return out.join('\n');
 }
 
+const WATCHPLAY_PLAYLIST_CACHE_MS = Math.max(
+  0,
+  Math.min(Number(process.env.WATCHPLAY_PLAYLIST_CACHE_MS || 5000), 10000)
+);
+const resolvedPlaylistCache = new Map();
+
+function extractHlsFromPage(html, pageUrl) {
+  const text = String(html || '')
+    .replace(/\\\//g, '/')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\x26/gi, '&')
+    .replace(/&amp;/gi, '&');
+  const patterns = [
+    /(?:file|url|src|source)\s*[:=]\s*["'](https?:\/\/[^"']+?\.m3u8[^"']*)["']/i,
+    /["'](https?:\/\/[^"'\s]+?\.m3u8[^"'\s]*)["']/i,
+    /(?:file|url|src|source)\s*[:=]\s*["']([^"']+?\.m3u8[^"']*)["']/i,
+    /["']([^"'\s]+?\.m3u8[^"'\s]*)["']/i,
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (!match?.[1]) continue;
+    try {
+      return new URL(match[1].replace(/&amp;/gi, '&'), pageUrl).href;
+    } catch {}
+  }
+  return null;
+}
+
+async function resolvePageToPlaylist(pageUrl, requestHeaders, forceRelay) {
+  const cacheKey = JSON.stringify([
+    pageUrl,
+    requestHeaders.Referer || '',
+    requestHeaders.Origin || '',
+    requestHeaders['User-Agent'] || '',
+    !!forceRelay,
+  ]);
+  const now = Date.now();
+  const hit = resolvedPlaylistCache.get(cacheKey);
+  if (hit && hit.expiresAt > now) return hit;
+  if (hit) resolvedPlaylistCache.delete(cacheKey);
+
+  const pageHeaders = { ...requestHeaders };
+  delete pageHeaders.Range;
+  const pageFetch = await rfetch(pageUrl, { method: 'GET', headers: pageHeaders }, { forceRelay });
+  if (!pageFetch.ok) throw new Error(`page_fetch_${pageFetch.error || 'failed'}`);
+  if (!pageFetch.res.ok) {
+    const status = pageFetch.res.status;
+    await pageFetch.res.body?.cancel?.().catch(() => {});
+    throw new Error(`page_${status}`);
+  }
+
+  const html = await pageFetch.res.text();
+  const playlistUrl = extractHlsFromPage(html, pageUrl);
+  if (!playlistUrl) throw new Error('sem_m3u8_na_pagina');
+
+  let pageOrigin = requestHeaders.Origin || '';
+  try { pageOrigin = pageOrigin || new URL(pageUrl).origin; } catch {}
+  const playlistHeaders = {
+    ...pageHeaders,
+    Referer: pageUrl,
+    ...(pageOrigin ? { Origin: pageOrigin } : {}),
+  };
+  delete playlistHeaders.Range;
+
+  // Mantém a mesma rota de saída usada ao obter a página para evitar trocar o IP
+  // associado ao token assinado da playlist.
+  const playlistFetch = await rfetch(
+    playlistUrl,
+    { method: 'GET', headers: playlistHeaders },
+    pageFetch.via === 'relay' ? { forceRelay: true } : { relay: false }
+  );
+  if (!playlistFetch.ok) throw new Error(`playlist_fetch_${playlistFetch.error || 'failed'}`);
+  if (!playlistFetch.res.ok) {
+    const status = playlistFetch.res.status;
+    await playlistFetch.res.body?.cancel?.().catch(() => {});
+    throw new Error(`playlist_${status}`);
+  }
+
+  const rawText = await playlistFetch.res.text();
+  if (!rawText.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) {
+    throw new Error('resposta_nao_e_m3u8');
+  }
+  const effectivePlaylistUrl = getEffectiveUrl(playlistFetch.res, playlistFetch.via, playlistUrl);
+  const resolved = {
+    playlistUrl: effectivePlaylistUrl,
+    rawText,
+    via: playlistFetch.via,
+    expiresAt: now + WATCHPLAY_PLAYLIST_CACHE_MS,
+  };
+
+  if (WATCHPLAY_PLAYLIST_CACHE_MS > 0) {
+    if (resolvedPlaylistCache.size > 100) {
+      for (const [key, value] of resolvedPlaylistCache) {
+        if (value.expiresAt <= now) resolvedPlaylistCache.delete(key);
+      }
+      if (resolvedPlaylistCache.size > 100) resolvedPlaylistCache.clear();
+    }
+    resolvedPlaylistCache.set(cacheKey, resolved);
+  }
+  return resolved;
+}
+
 function isMpegTsChunk(chunk) {
   if (!chunk || chunk.length < 1) return false;
   if (chunk[0] !== 0x47) return false;
@@ -245,6 +347,7 @@ export default async function handler(req, res) {
   const origin = reqUrl.searchParams.get('origin') || '';
   const ua = reqUrl.searchParams.get('ua') || BROWSER_UA;
   const forceRelay = reqUrl.searchParams.get('relay') === '1';
+  const resolvePage = reqUrl.searchParams.get('resolvePage') === '1';
 
   const headers = {
     'User-Agent': ua,
@@ -260,6 +363,32 @@ export default async function handler(req, res) {
   const isRealPartialRange = /^bytes=\d+-\d+$/i.test(clientRange) || /^bytes=[1-9]\d*-$/i.test(clientRange);
   if (isRealPartialRange) {
     headers.Range = clientRange;
+  }
+
+  if (resolvePage) {
+    try {
+      const resolved = await resolvePageToPlaylist(targetUrl, headers, forceRelay);
+      const streamRef = targetUrl;
+      const streamOrigin = origin || (() => { try { return new URL(targetUrl).origin; } catch { return ''; } })();
+      const sourceHostSet = new Set();
+      try { sourceHostSet.add(new URL(targetUrl).hostname.toLowerCase()); } catch {}
+      try { sourceHostSet.add(new URL(resolved.playlistUrl).hostname.toLowerCase()); } catch {}
+
+      const rewritten = rewriteM3u8(resolved.rawText, resolved.playlistUrl, getProxyBase(req), {
+        ref: streamRef,
+        origin: streamOrigin,
+        ua,
+        relay: forceRelay || resolved.via === 'relay',
+        sourceHostSet,
+      });
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'HEAD') return res.status(200).end();
+      return res.status(200).send(rewritten);
+    } catch (e) {
+      const message = String(e?.message || e).slice(0, 160);
+      return res.status(502).send(`WatchPlay resolve failed: ${message}`);
+    }
   }
 
   const fetched = await rfetch(
