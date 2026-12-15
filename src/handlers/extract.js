@@ -13,6 +13,13 @@ export const config = { maxDuration: 30 };
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const STREMIO_UA = 'Stremio/4.4.168';
+const STREMIO_HEADERS = {
+  'User-Agent': STREMIO_UA,
+  'X-Stremio-Version': '4.4.168',
+  'X-Stremio-Platform': 'web',
+  Accept: 'application/json, text/plain, */*',
+  'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+};
 const PROXY_BASE = (process.env.PROXY_BASE_URL || '').replace(/\/$/, '');
 
 // ============ ORQUESTRAÇÃO (novo) ============
@@ -250,6 +257,7 @@ function buildProxiedUrl(fonte, proxyBase = PROXY_BASE) {
   if (fonte.origin) p.set('origin', String(fonte.origin).replace(/\\u0026/g, '&'));
   if (fonte.userAgent) p.set('ua', String(fonte.userAgent).replace(/\\u0026/g, '&'));
   if (fonte.forceRelay) p.set('relay', '1');
+  if (fonte.resolvePage) p.set('resolvePage', '1');
   return `${base}/api/proxy?${p.toString()}`;
 }
 
@@ -275,6 +283,7 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
     ...(fonte.referer ? { referer: fonte.referer } : {}),
     ...(fonte.origin ? { origin: fonte.origin } : {}),
     ...(fonte.forceRelay ? { forceRelay: true } : {}),
+    ...(fonte.resolvePage ? { resolvePage: true } : {}),
     ...(fonte.trusted ? { trusted: true } : {}),
     ...(fonte.noProxy ? { noProxy: true } : {}),
     ...(fonte.subtitles ? { subtitles: fonte.subtitles } : {}),
@@ -645,30 +654,67 @@ function extractHls(html) {
   return null;
 }
 
-async function getWatchPlayUrl(tmdb, type, season, episode, diag) {
+async function getWatchPlaySource(tmdb, type, season, episode, diag = {}) {
   if (!tmdb) { diag.status = 'sem_tmdb'; return null; }
-  const attempts = type === 'movie'
-    ? [['https://v1.watchplay.shop', `/movie/${tmdb}`], ['https://v2.watchplay.shop', `/filme/${tmdb}`], ['https://v1.watchplay.shop', `/filme/${tmdb}`]]
-    : [['https://v1.watchplay.shop', `/tvshow/${tmdb}/${season}/${episode}`], ['https://v2.watchplay.shop', `/serie/${tmdb}/${season}/${episode}`], ['https://v1.watchplay.shop', `/serie/${tmdb}/${season}/${episode}`]];
+  const isMovie = type === 'movie';
+  const attempts = isMovie
+    ? [
+        { base: 'https://v2.watchplay.shop', path: `/filme/${tmdb}` },
+        { base: 'https://v1.watchplay.shop', path: `/filme/${tmdb}` },
+        { base: 'https://v2.watchplay.shop', path: `/movie/${tmdb}` },
+      ]
+    : [
+        { base: 'https://v2.watchplay.shop', path: `/serie/${tmdb}/${season}/${episode}` },
+        { base: 'https://v2.watchplay.shop', path: `/tvshow/${tmdb}/${season}/${episode}` },
+        { base: 'https://v1.watchplay.shop', path: `/serie/${tmdb}/${season}/${episode}` },
+      ];
 
-  const results = await Promise.all(attempts.map(async ([base, path]) => {
+  const tried = [];
+  for (const { base, path } of attempts) {
+    const pageUrl = `${base}${path}`;
     try {
-      const r = await rfetch(`${base}${path}`, {
+      const r = await rfetch(pageUrl, {
         redirect: 'follow',
-        headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html,*/*;q=0.8', Referer: 'https://seuseriado.pages.dev/' },
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,*/*;q=0.8',
+          Referer: 'https://seuseriado.pages.dev/',
+        },
       }, { directTimeoutMs: 7000 });
-      if (!r.ok) return null;
-      return extractHls(await r.text());
-    } catch {
-      return null;
+      tried.push({ page: pageUrl, status: r.status });
+      if (!r.ok) continue;
+
+      const html = await r.text();
+      if (!/\.m3u8/i.test(html) && !/file\s*[:=]/i.test(html)) {
+        tried[tried.length - 1].reason = 'sem_hls_no_html';
+        continue;
+      }
+
+      diag.status = 'pagina_encontrada';
+      diag.page_url = pageUrl;
+      diag.via = 'proxy-resolve';
+      return {
+        name: `WatchPlay ${isMovie ? '1080p' : `${season}x${episode} `}DUB`,
+        provider: 'WatchPlay',
+        url: pageUrl,
+        quality: '1080p',
+        dub: true,
+        kind: 'hls',
+        trusted: true,
+        referer: `${base}/`,
+        origin: base,
+        userAgent: BROWSER_UA,
+        resolvePage: true,
+      };
+    } catch (e) {
+      tried.push({ page: pageUrl, error: String(e?.message || e).slice(0, 80) });
     }
-  }));
+  }
 
-  const url = results.find(Boolean) || null;
-  diag.status = url ? 'stream_encontrado' : 'sem_video';
-  return url;
+  diag.status = 'sem_video';
+  diag.tried = tried;
+  return null;
 }
-
 // ============ XTREAM (2K / NIX / HYPETV) ============
 const safeDecode = (v) => {
   if (typeof v !== 'string') return '';
@@ -880,33 +926,91 @@ const STREMIO_PROVIDERS = [
   { name: 'TokyAddon', base: 'https://tokyaddon.vercel.app', timeout: 10000, anyId: false, max: 4 },
 ];
 
-async function getAddonJson(url, ua, ms, headersExtra) {
+const SHIELD_HTML_RE = /abra\s+no\s+(stremio|nuveio)|open\s+in\s+stremio|stremio\s+only|use\s+stremio|shield/i;
+
+async function getAddonJson(url, ua = STREMIO_UA, ms = 8000, headersExtra, options = {}) {
   const started = Date.now();
+  const headers = {
+    ...STREMIO_HEADERS,
+    ...(ua && ua !== STREMIO_UA ? { 'User-Agent': ua } : {}),
+    ...(headersExtra || {}),
+  };
+
   try {
-    const r = await rfetch(url, {
-      redirect: 'follow',
-      headers: {
-        'User-Agent': ua,
-        Accept: 'application/json, */*',
-        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-        ...(headersExtra || {}),
-      },
-    }, { directTimeoutMs: ms });
-    const took = Date.now() - started;
-    if (!r.ok) return { status: r.status, headers: Object.fromEntries(r.headers), took_ms: took };
-    const json = await r.json().catch(() => null);
-    return { status: r.status, streams: Array.isArray(json?.streams) ? json.streams : null, took_ms: took };
+    const r = await rfetchTracked(url, { redirect: 'follow', headers }, {
+      directTimeoutMs: ms,
+      forceRelay: !!options.forceRelay,
+    });
+    const contentType = r.res.headers.get('content-type') || '';
+    const text = await r.res.text();
+    const base = { status: r.res.status, via: r.via, took_ms: Date.now() - started };
+
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (json && Array.isArray(json.streams)) {
+      return { ...base, streams: json.streams, shield: false };
+    }
+
+    if (SHIELD_HTML_RE.test(text) || /<html\b/i.test(text) || /text\/html/i.test(contentType)) {
+      return { ...base, streams: null, shield: true, snippet: text.slice(0, 120) };
+    }
+    if (!r.res.ok) return { ...base, streams: null, error: `http_${r.res.status}` };
+    return { ...base, streams: null, error: json ? 'json_sem_streams' : 'resposta_nao_json' };
   } catch (e) {
-    return { status: 0, error: e.name === 'AbortError' ? 'timeout' : 'erro', took_ms: Date.now() - started };
+    return {
+      status: 0,
+      error: e.name === 'AbortError' ? 'timeout' : 'erro',
+      took_ms: Date.now() - started,
+    };
   }
 }
 
 async function fetchAddon(url, ms) {
-  const r = await getAddonJson(url, STREMIO_UA, ms);
-  if (r.streams) return { ok: true, status: r.status, streams: r.streams, tried: [], via: 'direct-or-relay' };
-  return { ok: false, status: r.status || 0, streams: [], tried: [`direct:${r.error || r.status}`] };
-}
+  let result = await getAddonJson(url, STREMIO_UA, ms);
+  if (result.streams) {
+    return { ok: true, status: result.status, streams: result.streams, tried: [], via: result.via };
+  }
 
+  const tried = [`${result.shield ? 'shield' : 'direct'}@${result.via || 'unknown'}`];
+  if (result.shield) {
+    // Resposta 200 com HTML de bloqueio não aciona o fallback automático por status.
+    const viaRelay = await getAddonJson(url, STREMIO_UA, ms, null, { forceRelay: true });
+    tried.push(`${viaRelay.shield ? 'shield' : (viaRelay.error || 'retry')}@${viaRelay.via || 'unknown'}`);
+    if (viaRelay.streams) {
+      return { ok: true, status: viaRelay.status, streams: viaRelay.streams, tried, via: viaRelay.via };
+    }
+    if (!viaRelay.shield) result = viaRelay;
+
+    // Alguns serviços reconhecem o cliente Nuveio em vez do cabeçalho Stremio.
+    if (viaRelay.shield) {
+      const nuveio = await getAddonJson(url, 'Nuveio/1.0', ms);
+      tried.push(`${nuveio.shield ? 'shield' : (nuveio.error || 'retry')}@${nuveio.via || 'unknown'}:nuveio`);
+      if (nuveio.streams) {
+        return { ok: true, status: nuveio.status, streams: nuveio.streams, tried, via: nuveio.via };
+      }
+      if (nuveio.shield) {
+        const nuveioRelay = await getAddonJson(url, 'Nuveio/1.0', ms, null, { forceRelay: true });
+        tried.push(`${nuveioRelay.shield ? 'shield' : (nuveioRelay.error || 'retry')}@${nuveioRelay.via || 'unknown'}:nuveio-relay`);
+        if (nuveioRelay.streams) {
+          return { ok: true, status: nuveioRelay.status, streams: nuveioRelay.streams, tried, via: nuveioRelay.via };
+        }
+        result = nuveioRelay;
+      } else {
+        result = nuveio;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: result.status || 0,
+    streams: [],
+    tried,
+    via: result.via,
+    shield: !!result.shield,
+    error: result.error,
+  };
+}
 function mapStream(s, providerName) {
   if (!s || typeof s !== 'object') return null;
 
@@ -969,7 +1073,14 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
     }
 
     if (!lastResult?.ok && !mapped.length) {
-      diag[p.name] = { ok: false, status: lastResult?.status || 0, tried: lastResult?.tried || [], took_ms: Date.now() - started };
+      diag[p.name] = {
+        ok: false,
+        status: lastResult?.status || 0,
+        shield: !!lastResult?.shield,
+        via: lastResult?.via,
+        tried: lastResult?.tried || [],
+        took_ms: Date.now() - started,
+      };
       return [];
     }
 
@@ -1003,7 +1114,7 @@ async function getPanelSources(imdb, tmdb, type, season, episode) {
         const path = type === 'movie' ? `movie/${id}` : `series/${id}:${season}:${episode}`;
         const r = await fetchAddon(`${base}/stream/${path}.json`, 8000);
         const name = String(c.name || 'Painel').slice(0, 40);
-        out.push(...r.streams.map((s) => mapStream(s, name)).filter(Boolean).slice(0, 5));
+        out.push(...(r.streams || []).map((s) => mapStream(s, name)).filter(Boolean).slice(0, 5));
       } else {
         const pattern = type === 'movie' ? c?.movie_pattern : c?.tv_pattern;
         const url = fillPattern(pattern, { imdb, tmdb, s: season, e: episode });
@@ -2576,8 +2687,8 @@ export default async function handler(req, res) {
 
 
       watchplay: async () => {
-        const url = await getWatchPlayUrl(tmdb, type, season, episode, watchDiag);
-        return url ? [{ name: 'WatchPlay HLS DUB', provider: 'WatchPlay', url, quality: '1080p', dub: true, kind: 'hls' }] : [];
+        const source = await getWatchPlaySource(tmdb, type, season, episode, watchDiag);
+        return source ? [source] : [];
       },
 
       painel: () => getPanelSources(imdb, tmdb, type, season, episode),
