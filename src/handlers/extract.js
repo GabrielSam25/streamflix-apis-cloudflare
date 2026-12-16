@@ -978,6 +978,9 @@ function mapStream(s, providerName) {
   const customOrigin = reqHeaders?.Origin || reqHeaders?.origin;
   const customUa = reqHeaders?.['User-Agent'] || reqHeaders?.['user-agent'];
 
+  const isStremioSource = Boolean(providerName);
+  const effectiveUa = customUa || (isStremioSource ? STREMIO_UA : undefined);
+  
   return {
     name: `${providerName}${quality ? ' ' + quality : ''}${dub ? ' DUB' : (isLeg ? ' LEG' : '')}`,
     provider: providerName,
@@ -987,10 +990,9 @@ function mapStream(s, providerName) {
     kind: /m3u8|hls\.php/i.test(url) ? 'hls' : 'video',
     ...(customReferer ? { referer: customReferer } : (isBestCine ? { referer: 'https://bestcine.dpdns.org/' } : {})),
     ...(customOrigin ? { origin: customOrigin } : (isBestCine ? { origin: 'https://bestcine.dpdns.org' } : {})),
-    ...(customUa ? { userAgent: customUa } : (isBestCine ? { userAgent: BROWSER_UA } : {})),
+    ...(effectiveUa ? { userAgent: effectiveUa } : {}),
     ...(isBestCine ? { followRedirect: true } : {}),
   };
-}
 
 async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
   const started = Date.now();
