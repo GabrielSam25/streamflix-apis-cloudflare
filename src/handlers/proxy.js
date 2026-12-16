@@ -355,6 +355,10 @@ export default async function handler(req, res) {
     'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
     'Accept-Encoding': 'identity',
   };
+  if (/stremio/i.test(ua)) {
+    headers['X-Stremio-Version'] = '4.4.168';
+    headers['X-Stremio-Platform'] = 'web';
+  }
   if (ref) headers.Referer = ref;
   if (origin) headers.Origin = origin;
 
