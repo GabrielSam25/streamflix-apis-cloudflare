@@ -92,7 +92,8 @@ function setCors(res) {
 }
 
 function getProxyBase(req) {
-  const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  const fallbackProto = req.socket?.encrypted ? 'https' : 'http';
+  const proto = String(req.headers['x-forwarded-proto'] || fallbackProto).split(',')[0].trim();
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
   return host ? `${proto}://${host}/api/proxy` : '/api/proxy';
 }
@@ -413,6 +414,7 @@ export default async function handler(req, res) {
 
   if (upstream.status >= 400) {
     const errText = req.method === 'HEAD' ? '' : await upstream.text().catch(() => '');
+    await upstream.body?.cancel?.().catch(() => {});
     return res.status(upstream.status).send(errText);
   }
 
@@ -431,9 +433,16 @@ export default async function handler(req, res) {
 
   const reader = upstream.body.getReader();
   let aborted = false;
-  req.on('close', () => {
+  const onAbort = () => {
+    if (aborted) return;
     aborted = true;
     reader.cancel().catch(() => {});
+  };
+  // req 'close' dispara também quando a requisição termina normalmente em Node 16+;
+  // só conta como cancelamento se o cliente fechar antes da resposta terminar.
+  req.on('aborted', onAbort);
+  res.on('close', () => {
+    if (!res.writableFinished) onAbort();
   });
 
   let firstChunk = null;
@@ -465,7 +474,7 @@ export default async function handler(req, res) {
     peekStr.startsWith('#EXTM3U') ||
     upstreamCt.toLowerCase().includes('mpegurl');
 
-  if (looksLikeM3u8 && peekStr.startsWith('#EXTM3U')) {
+  if (looksLikeM3u8 && (peekStr.startsWith('#EXTM3U') || peekStr.startsWith('#EXT'))) {
     const chunks = [Buffer.from(firstChunk)];
     try {
       while (true) {
