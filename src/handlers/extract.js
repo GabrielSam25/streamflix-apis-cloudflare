@@ -910,6 +910,85 @@ const STREMIO_PROVIDERS = [
 
 const SHIELD_HTML_RE = /abra\s+no\s+(stremio|nuveio)|open\s+in\s+stremio|stremio\s+only|use\s+stremio|shield/i;
 
+// Antes de entregar um stream de addon, resolve o link e confere se ele entrega mídia.
+// O FenixFlix (stream.fenixhub.online) responde com um 302 para o arquivo real (MP4/HLS)
+// quando a chamada usa os headers do Stremio. Se a chamada parece navegador, ele devolve
+// uma página "Transmissão Protegida". Por isso o link é resolvido aqui e o stream sai
+// já apontando para o arquivo de vídeo final, sem passar pela página de proteção.
+const PROBE_TIMEOUT_MS = 3500;
+const PROBE_HTML_RE = /^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i;
+const FENIX_RESOLVE_HOST_RE = /(?:^|\.)fenixhub\.online$/i;
+
+async function resolveStreamMedia(s) {
+  if (!s || !s.url || !/^https?:\/\//i.test(s.url)) return { ok: false };
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const headers = {
+      'User-Agent': s.userAgent || STREMIO_UA,
+      Accept: '*/*',
+      'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+      'Accept-Encoding': 'identity',
+      Range: 'bytes=0-2047',
+    };
+    if (/stremio/i.test(headers['User-Agent'])) {
+      headers['X-Stremio-Version'] = '4.4.168';
+      headers['X-Stremio-Platform'] = 'web';
+    }
+    if (s.referer) headers.Referer = s.referer;
+    if (s.origin) headers.Origin = s.origin;
+
+    // redirect:'follow' faz o 302 do fenixhub ser seguido até o MP4/HLS real.
+    const r = await fetch(s.url, { method: 'GET', redirect: 'follow', headers, signal: c.signal });
+    if (!r.ok) {
+      await r.body?.cancel?.().catch(() => {});
+      return { ok: false };
+    }
+    const ct = String(r.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/json')) {
+      await r.body?.cancel?.().catch(() => {});
+      return { ok: false };
+    }
+    const reader = r.body?.getReader?.();
+    if (!reader) return { ok: false };
+    let chunks = [];
+    let total = 0;
+    while (total < 512) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value?.length) {
+        chunks.push(Buffer.from(value));
+        total += value.length;
+      }
+    }
+    reader.cancel().catch(() => {});
+    if (!total) return { ok: false };
+    const head = Buffer.concat(chunks).subarray(0, 512).toString('utf8').replace(/^\uFEFF/, '');
+    if (PROBE_HTML_RE.test(head) || /<html[\s>]/i.test(head) || SHIELD_HTML_RE.test(head)) return { ok: false };
+    const finalUrl = r.url || s.url;
+    const isHls = ct.includes('mpegurl') || head.trimStart().startsWith('#EXTM3U') || /\.m3u8(?:$|[?#])/i.test(finalUrl);
+    const isVideo = ct.includes('video/') || ct.includes('audio/') || ct.includes('matroska') || /\.(?:mp4|mkv|webm|mov)(?:$|[?#])/i.test(finalUrl);
+    const len = Number(r.headers.get('content-length') || 0);
+    if (!isHls && len > 0 && len < 1024) return { ok: false };
+    if (!isHls && !isVideo) return { ok: false };
+
+    let shouldResolveUrl = false;
+    try {
+      shouldResolveUrl = FENIX_RESOLVE_HOST_RE.test(new URL(s.url).hostname);
+    } catch {}
+    return {
+      ok: true,
+      url: shouldResolveUrl ? finalUrl : s.url,
+      kind: isHls ? 'hls' : 'video',
+      resolved: shouldResolveUrl && finalUrl !== s.url,
+    };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 async function getAddonJson(url, ua = STREMIO_UA, ms = 8000, headersExtra, options = {}) {
   const started = Date.now();
   const headers = {
@@ -1038,14 +1117,30 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
       return [];
     }
 
-    const out = mapped.slice(0, p.max || 10);
+    const candidates = mapped.slice(0, p.max || 10);
+    const checks = await Promise.all(candidates.map((s) => resolveStreamMedia(s)));
+    const out = [];
+    let dropped = 0;
+    let resolvedCount = 0;
+    candidates.forEach((s, i) => {
+      const r = checks[i];
+      if (!r?.ok) { dropped++; return; }
+      if (r.resolved) resolvedCount++;
+      out.push({
+        ...s,
+        url: r.url || s.url,
+        ...(r.kind ? { kind: r.kind } : {}),
+      });
+    });
     const totalRaw = lastResult?.streams?.length || 0;
     diag[p.name] = {
       ok: true,
       id_used: usedId,
       count: out.length,
       total_raw: totalRaw,
+      ...(resolvedCount > 0 ? { resolved_urls: resolvedCount } : {}),
       ...(totalRaw > mapped.length ? { filtered: totalRaw - mapped.length } : {}),
+      ...(dropped > 0 ? { probe_dropped: dropped, reason: out.length ? 'fontes_mortas_removidas' : 'fontes_mortas_ou_protegidas' } : {}),
       ...(totalRaw > 0 && mapped.length === 0 ? { reason: 'streams_filtrados' } : {}),
       via: lastResult?.via || 'direct-or-relay',
       took_ms: Date.now() - started,
