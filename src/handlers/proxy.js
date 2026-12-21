@@ -363,6 +363,20 @@ export default async function handler(req, res) {
   if (ref) headers.Referer = ref;
   if (origin) headers.Origin = origin;
 
+  // Links do FenixFlix (stream.fenixhub.online) só devolvem o 302 para o vídeo
+  // quando a chamada parece o app Stremio. Com cara de navegador vem a página
+  // "Transmissão Protegida". Força os headers do Stremio para pegar o arquivo.
+  try {
+    if (/(?:^|\.)fenixhub\.online$/i.test(new URL(targetUrl).hostname)) {
+      headers['User-Agent'] = 'Stremio/4.4.168';
+      headers['X-Stremio-Version'] = '4.4.168';
+      headers['X-Stremio-Platform'] = 'web';
+      headers.Accept = '*/*';
+      delete headers.Referer;
+      delete headers.Origin;
+    }
+  } catch {}
+
   // Nunca encaminha "Range: bytes=0-" ao upstream/relay para evitar 206 sem Content-Range
   const clientRange = String(req.headers.range || '').trim();
   const isRealPartialRange = /^bytes=\d+-\d+$/i.test(clientRange) || /^bytes=[1-9]\d*-$/i.test(clientRange);
@@ -415,6 +429,10 @@ export default async function handler(req, res) {
   if (upstream.status >= 400) {
     const errText = req.method === 'HEAD' ? '' : await upstream.text().catch(() => '');
     await upstream.body?.cancel?.().catch(() => {});
+    // Não devolve página HTML de proteção/erro (ex.: "Transmissão Protegida") ao player.
+    if (upstreamCt.toLowerCase().includes('text/html') || /^\s*<(?:!doctype|html)\b/i.test(errText)) {
+      return res.status(502).json({ error: `Fonte protegida ou indisponível (HTTP ${upstream.status})` });
+    }
     return res.status(upstream.status).send(errText);
   }
 
@@ -503,6 +521,14 @@ export default async function handler(req, res) {
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).send(rewritten);
+  }
+
+  // Página HTML de proteção/erro (ex.: "Transmissão Protegida") não pode ir ao player
+  // como se fosse vídeo. Segmentos TS disfarçados de .css/.html continuam passando.
+  const firstIsTs = isMpegTsChunk(firstChunk);
+  if (!firstIsTs && (/^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(peekStr) || upstreamCt.toLowerCase().includes('text/html'))) {
+    reader.cancel().catch(() => {});
+    return res.status(502).json({ error: 'Fonte protegida ou indisponível: página HTML no lugar do vídeo' });
   }
 
   // Binário / segmento: streaming direto sem acumular na memória
