@@ -23,6 +23,7 @@ const ROUTES = {
   '/api/extract': extractHandler,
   '/api/catalogo': catalogoHandler,
   '/api/proxy': proxyHandler,
+  '/api/live': liveHandler,          // <-- adicione esta linha
   '/api/sync-tmdb': syncTmdbHandler,
   '/api/process-pending': processPendingHandler,
   '/api/admin-recent': adminRecentHandler,
