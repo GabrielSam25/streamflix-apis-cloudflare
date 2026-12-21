@@ -53,11 +53,25 @@ function parseQuery(req) {
 }
 
 function proxyBase(req) {
-  const env = (process.env.PROXY_BASE || '').replace(/\/$/, '');
-  if (env) return env;
+  // 1) Base fixa via env (funciona no cron, onde não há request de origem)
+  const envBase =
+    (typeof process !== 'undefined' && process.env && process.env.PROXY_BASE) ||
+    (req.env && req.env.PROXY_BASE) ||
+    '';
+  if (envBase) return String(envBase).replace(/\/$/, '');
+
+  // 2) Deriva da URL absoluta do request (Workers sempre tem req.url absoluto)
+  try {
+    const u = new URL(req.url || '/', 'http://localhost');
+    if (u.host) return `${u.protocol}//${u.host}`.replace(/\/$/, '');
+  } catch {}
+
+  // 3) Fallback por headers (compatibilidade Vercel / proxies)
   const host = req.headers?.['x-forwarded-host'] || req.headers?.host || '';
   if (!host) return '';
-  const proto = req.headers?.['x-forwarded-proto'] || (req.connection?.encrypted ? 'https' : 'http');
+  const proto =
+    req.headers?.['x-forwarded-proto'] ||
+    (req.connection?.encrypted ? 'https' : 'http');
   return `${proto}://${host}`.replace(/\/$/, '');
 }
 
