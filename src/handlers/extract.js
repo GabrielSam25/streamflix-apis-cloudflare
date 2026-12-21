@@ -352,7 +352,7 @@ async function getRedeFlixSources(tmdb, type, season, episode, diag = {}) {
     return list;
   } catch (err) {
     diag.status = 'erro';
-    diag.error = err.message;
+    diag.error = String(err?.cause?.code || err?.message || err);
     return [];
   }
 }
@@ -602,6 +602,7 @@ async function getDioneyToken(creds, diag) {
     try {
       const r = await rjson('https://dioneyflix.notiffly.com.br/api/auth/login', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: creds.email, password: creds.password }),
       });
       const token = r.data?.token || r.data?.data?.token;
@@ -613,6 +614,8 @@ async function getDioneyToken(creds, diag) {
       }
       loginBlockedUntil = Date.now() + 20000;
       diag.status = r.status === 0 || r.status >= 500 ? 'fonte_indisponivel' : 'login_falhou';
+      diag.login_http = r.status;
+      if (r.data?.error) diag.login_error = String(r.data.error).slice(0, 120);
       return null;
     } finally {
       loggingIn = null;
@@ -680,12 +683,17 @@ async function getWatchPlaySource(tmdb, type, season, episode, diag = {}) {
   diag.status = url ? 'stream_encontrado' : 'sem_video';
   if (!url) return null;
   return {
-    name: `WatchPlay ${isMovie ? '1080p' : `${season}x${episode} `}DUB`,
+    name: `WatchPlay ${isMovie ? '1080p ' : `${season}x${episode} `}DUB`,
     provider: 'WatchPlay',
     url,
     quality: '1080p',
     dub: true,
     kind: 'hls',
+    // O CDN (hclod.qzz.io) devolve 403 sem Referer; so o v2.watchplay.shop libera.
+    // Verificado no relay de producao: com ref v2 o playlist vem 200; sem ref, 403.
+    referer: 'https://v2.watchplay.shop/',
+    origin: 'https://v2.watchplay.shop',
+    userAgent: BROWSER_UA,
   };
 }
 
@@ -980,7 +988,7 @@ function mapStream(s, providerName) {
 
   const isStremioSource = Boolean(providerName);
   const effectiveUa = customUa || (isStremioSource ? STREMIO_UA : undefined);
-  
+
   return {
     name: `${providerName}${quality ? ' ' + quality : ''}${dub ? ' DUB' : (isLeg ? ' LEG' : '')}`,
     provider: providerName,
@@ -993,6 +1001,7 @@ function mapStream(s, providerName) {
     ...(effectiveUa ? { userAgent: effectiveUa } : {}),
     ...(isBestCine ? { followRedirect: true } : {}),
   };
+}
 
 async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
   const started = Date.now();
@@ -1030,11 +1039,14 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
     }
 
     const out = mapped.slice(0, p.max || 10);
+    const totalRaw = lastResult?.streams?.length || 0;
     diag[p.name] = {
       ok: true,
       id_used: usedId,
       count: out.length,
-      total_raw: lastResult?.streams?.length || 0,
+      total_raw: totalRaw,
+      ...(totalRaw > mapped.length ? { filtered: totalRaw - mapped.length } : {}),
+      ...(totalRaw > 0 && mapped.length === 0 ? { reason: 'streams_filtrados' } : {}),
       via: lastResult?.via || 'direct-or-relay',
       took_ms: Date.now() - started,
     };
@@ -2258,10 +2270,12 @@ async function getCineveoSources(media, season, episode, diag = {}) {
   try {
     let matchedItems = [];
     const searchDiags = [];
+    let lastSearchStatus = 0;
 
     for (const term of searchTerms) {
       const r = await cineveoApiJson(`type=${cineveoType}&search=${encodeURIComponent(term)}&page=1`, 10000);
       const items = Array.isArray(r.data?.items) ? r.data.items : [];
+      lastSearchStatus = r.status;
       searchDiags.push({ term, status: r.status, total: items.length });
 
       if (r.status === 200 && items.length) {
@@ -2283,7 +2297,7 @@ async function getCineveoSources(media, season, episode, diag = {}) {
     }));
 
     if (!matchedItems.length) {
-      diag.status = 'nao_encontrado';
+      diag.status = lastSearchStatus === 200 ? 'nao_encontrado' : `busca_${lastSearchStatus || 'falhou'}`;
       return [];
     }
 
@@ -2461,16 +2475,22 @@ async function getVeyraSources(tmdb, imdb, type, season, episode, tokenOverride,
     }
 
     diag.total_raw = streams.length;
+    diag.stream_fields = Object.keys(streams[0] || {}).slice(0, 12);
 
     // Passo 2 — resolver o redirect (302) logo após o passo 1 (token expira rápido)
     const attempts = [];
     const resolvedList = await Promise.all(
       streams.slice(0, 6).map(async (s, idx) => {
-        const signedUrl = typeof s?.url === 'string' ? s.url.trim() : '';
-        if (!/^https?:\/\//i.test(signedUrl)) return null;
-
-        const dEntry = { idx };
+        const dEntry = { idx, fields: Object.keys(s || {}).slice(0, 10) };
         attempts.push(dEntry);
+        // Veyra pode devolver { externalUrl } (aviso "Veyra mudou") em vez de { url }.
+        const signedUrl = [s?.url, s?.file, s?.link]
+          .find((v) => typeof v === 'string' && /^https?:\/\//i.test(v.trim()))?.trim() || '';
+        if (!signedUrl) {
+          dEntry.reason = s?.externalUrl ? 'external_url' : 'sem_url';
+          if (s?.externalUrl) dEntry.external_url = String(s.externalUrl).slice(0, 160);
+          return null;
+        }
         try {
           const finalUrl = await resolveVeyraRedirect(signedUrl, dEntry);
           if (!finalUrl || !/^https?:\/\//i.test(finalUrl)) {
@@ -2509,7 +2529,20 @@ async function getVeyraSources(tmdb, imdb, type, season, episode, tokenOverride,
     const out = resolvedList.filter(Boolean);
     diag.attempts = attempts;
     diag.total = out.length;
-    diag.status = out.length ? 'sucesso' : 'falha_redirect';
+    if (out.length) {
+      diag.status = 'sucesso';
+    } else {
+      const notice = streams.find((s) => s?.externalUrl
+        || /mudou|entre com o discord|instale de novo/i.test(`${s?.name || ''} ${s?.description || ''}`));
+      if (notice) {
+        // Token antigo/ausente: a Veyra responde so com o aviso de migracao.
+        diag.status = 'token_invalido';
+        diag.external_url = String(notice.externalUrl || 'https://veyra.shardweb.app/entrar').slice(0, 160);
+        diag.hint = 'Veyra exige login pelo Discord; gere um endereco pessoal novo.';
+      } else {
+        diag.status = 'falha_redirect';
+      }
+    }
     return out;
   } catch (err) {
     diag.status = 'erro';
@@ -2557,6 +2590,16 @@ async function resolveMediaFromTmdb({ tmdbKey, media, kind, imdbRef }) {
 }
 
 // ============ HANDLER PRINCIPAL ============
+function parseQuery(req) {
+  if (req.query && typeof req.query === 'object' && Object.keys(req.query).length) return req.query;
+  try {
+    const u = new URL(req.url || '/', 'http://localhost');
+    return Object.fromEntries(u.searchParams.entries());
+  } catch {
+    return {};
+  }
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -2565,7 +2608,7 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   const t0 = Date.now();
-  const query = req.query || {};
+  const query = parseQuery(req);
   const type = /^(tv|series|serie)$/i.test(String(query.type || '')) ? 'tv' : 'movie';
   const tmdbIn = query.tmdb ? Number(query.tmdb) : undefined;
   const imdbIn = /^tt\d+$/i.test(String(query.imdb || '')) ? String(query.imdb).toLowerCase() : '';
@@ -2666,7 +2709,10 @@ export default async function handler(req, res) {
 
       veyra: () => getVeyraSources(tmdb, imdb, type, season, episode, query.veyra_token, veyraDiag),
 
-      novelas: () => getNovelasFlixSources({ tmdb, title: media.title, season, episode, diag: novelasDiag }),
+      novelas: () => {
+        if (type !== 'tv') { novelasDiag.status = 'so_serie'; return []; }
+        return getNovelasFlixSources({ tmdb, title: media.title, season, episode, diag: novelasDiag });
+      },
 
       brflix: () => getAllBrflixResolvers(media, season, episode, brflixDiag),
 
@@ -2711,9 +2757,11 @@ export default async function handler(req, res) {
     // Chamada completa (sem providers=) continua esperando tudo, como antes.
     // A antecipação vale para as chamadas por grupo, que é como o player novo vai usar.
     if (!(query.providers || query.group)) earlyCap = 0;
-    if (Number.isFinite(Number(query.early_ms))) earlyCap = Math.max(0, Number(query.early_ms));
+    if (query.early_ms != null && String(query.early_ms).trim() !== '' && Number.isFinite(Number(query.early_ms))) {
+      earlyCap = Math.max(0, Number(query.early_ms));
+    }
     if (!Number.isFinite(earlyCap)) earlyCap = EARLY_DEFAULT_MS;
-    const settleWindow = Number.isFinite(Number(query.settle_ms))
+    const settleWindow = query.settle_ms != null && String(query.settle_ms).trim() !== '' && Number.isFinite(Number(query.settle_ms))
       ? Math.max(0, Number(query.settle_ms))
       : EARLY_SETTLE_MS;
 
