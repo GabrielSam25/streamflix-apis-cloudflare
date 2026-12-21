@@ -887,7 +887,7 @@ async function loadPanelSources() {
 }
 
 // ============ STREMIO ADDONS ============
-const BAD_STREAM_RE = /koyeb\.(app|dev)|bloqueado|hubcloud\./i;
+const BAD_STREAM_RE = /koyeb\.(app|dev)|bloqueado|hubcloud\.|discord\.(gg|com)/i;
 const HTTPS_HOSTS_RE = /fenixhub\.online|cloutteam\.com|baby-beamup\.club|bscine\.(alwaysdata\.net|bsweb\.kdns\.fr)|postclub\.me|hayd\.uk|thevolecitor\.qzz\.io|cinelivre\.space|cinerebr\.dpdns\.org/i;
 const FENIX_BASE = (process.env.FENIX_BASE || 'https://fenixflix.fenixhub.online').replace(/\/$/, '');
 const FROST_BASE = (process.env.FROST_BASE || 'https://froststream.cloutteam.com/usr_392e946ce89f1dafd881').replace(/\/$/, '');
@@ -906,6 +906,9 @@ const STREMIO_PROVIDERS = [
   { name: 'Mico-Leão Dublado', base: 'https://27a5b2bfe3c0-stremio-brazilian-addon.baby-beamup.club', timeout: 10000, anyId: false, max: 8 },
   { name: 'CNCVerse Bridge', base: 'https://cncverse.dpdns.org', timeout: 15000, anyId: true, max: 12 },
   { name: 'TokyAddon', base: 'https://tokyaddon.vercel.app', timeout: 10000, anyId: false, max: 4 },
+  // Addons PT-BR testados em 21/12/2026.
+  { name: 'King Cine', base: 'https://109-111-47-75.sslip.io', timeout: 13000, anyId: true, max: 8 },
+  { name: 'Kydra Web', base: 'https://kydra-web-addon-ljv0.onrender.com', timeout: 12000, anyId: true, max: 6 },
 ];
 
 const SHIELD_HTML_RE = /abra\s+no\s+(stremio|nuveio)|open\s+in\s+stremio|stremio\s+only|use\s+stremio|shield/i;
