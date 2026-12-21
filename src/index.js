@@ -7,6 +7,7 @@
 
 import { invokeHandler } from './adapter.js';
 import extractHandler from './handlers/extract.js';
+import liveHandler from './handlers/live.js';
 import catalogoHandler from './handlers/catalogo.js';
 import proxyHandler from './handlers/proxy.js';
 import syncTmdbHandler from './handlers/sync-tmdb.js';
