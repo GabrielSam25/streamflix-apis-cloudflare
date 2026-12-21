@@ -983,7 +983,9 @@ async function resolveStreamMedia(s) {
       resolved: shouldResolveUrl && finalUrl !== s.url,
     };
   } catch {
-    return { ok: false };
+    // Timeout/rede: não dá para confirmar. Mantém o stream com a URL original;
+    // o proxy resolve o 302 com os headers do Stremio na hora de tocar.
+    return { ok: false, soft: true };
   } finally {
     clearTimeout(t);
   }
@@ -1122,15 +1124,22 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
     const out = [];
     let dropped = 0;
     let resolvedCount = 0;
+    let unverified = 0;
     candidates.forEach((s, i) => {
       const r = checks[i];
-      if (!r?.ok) { dropped++; return; }
-      if (r.resolved) resolvedCount++;
-      out.push({
-        ...s,
-        url: r.url || s.url,
-        ...(r.kind ? { kind: r.kind } : {}),
-      });
+      if (r?.ok) {
+        if (r.resolved) resolvedCount++;
+        out.push({
+          ...s,
+          url: r.url || s.url,
+          ...(r.kind ? { kind: r.kind } : {}),
+        });
+        return;
+      }
+      // Sem confirmação (timeout/rede): mantém o stream. O proxy busca o 302
+      // do FenixFlix com headers do Stremio e entrega o vídeo.
+      if (r?.soft) { unverified++; out.push(s); return; }
+      dropped++;
     });
     const totalRaw = lastResult?.streams?.length || 0;
     diag[p.name] = {
@@ -1139,6 +1148,7 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
       count: out.length,
       total_raw: totalRaw,
       ...(resolvedCount > 0 ? { resolved_urls: resolvedCount } : {}),
+      ...(unverified > 0 ? { unverified } : {}),
       ...(totalRaw > mapped.length ? { filtered: totalRaw - mapped.length } : {}),
       ...(dropped > 0 ? { probe_dropped: dropped, reason: out.length ? 'fontes_mortas_removidas' : 'fontes_mortas_ou_protegidas' } : {}),
       ...(totalRaw > 0 && mapped.length === 0 ? { reason: 'streams_filtrados' } : {}),
