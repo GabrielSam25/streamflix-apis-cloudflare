@@ -6,7 +6,7 @@
 // sync-tmdb e process-pending internamente.
 
 import { invokeHandler } from './adapter.js';
-import extractHandler from './handlers/extract.js';
+import extractHandler, { probeSourcesHandler } from './handlers/extract.js';
 import liveHandler from './handlers/live.js';
 import catalogoHandler from './handlers/catalogo.js';
 import proxyHandler from './handlers/proxy.js';
@@ -21,6 +21,7 @@ import tmdbTipoHandler from './handlers/tmdb-tipo.js';
 
 const ROUTES = {
   '/api/extract': extractHandler,
+  '/api/probe-sources': probeSourcesHandler,
   '/api/catalogo': catalogoHandler,
   '/api/proxy': proxyHandler,
   '/api/live': liveHandler,          // <-- adicione esta linha
@@ -69,7 +70,9 @@ async function handleApi(request, env, ctx) {
   const extra =
     handler === processPendingHandler || handler === adminPendingHandler
       ? { fontesBase: env.FONTES_API_BASE || url.origin, selfFetch: env.SELF }
-      : {};
+      : handler === extractHandler
+        ? { selfFetch: env.SELF }
+        : {};
   const response = await invokeHandler(handler, request, env, ctx, extra);
   return withCors(response);
 }
