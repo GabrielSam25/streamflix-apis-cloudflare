@@ -304,7 +304,18 @@ function isMpegTsChunk(chunk) {
   return chunk.length < 189 || chunk[188] === 0x47;
 }
 
+function isFmp4Chunk(chunk) {
+  if (!chunk || chunk.length < 8) return false;
+  const type = Buffer.from(chunk.subarray(4, 8)).toString('latin1');
+  return ['styp', 'ftyp', 'moof', 'moov', 'sidx', 'free', 'skip'].includes(type);
+}
+
 function resolveSegmentContentType(rawCt, targetUrl, firstChunk) {
+  // Fragmento fMP4 (styp/ftyp/moof) servido como video/mp2t engasga no
+  // hls.js/MSE do Chrome: o tipo real vem da caixa, nao do header da origem.
+  if (!isMpegTsChunk(firstChunk) && (isFmp4Chunk(firstChunk) || /\.(?:m4s|mp4|m4v)(?:$|[?#])/i.test(targetUrl))) {
+    return 'video/mp4';
+  }
   const ctLower = String(rawCt || '').toLowerCase();
   if (
     isMpegTsChunk(firstChunk) ||
@@ -321,7 +332,7 @@ function resolveSegmentContentType(rawCt, targetUrl, firstChunk) {
   if (!rawCt || ctLower.includes('application/octet-stream')) {
     if (/\.mp4(?:$|[?#])/i.test(targetUrl)) return 'video/mp4';
     if (/\.aac(?:$|[?#])/i.test(targetUrl)) return 'audio/aac';
-    if (/\.m4s(?:$|[?#])/i.test(targetUrl)) return 'video/iso.segment';
+    if (/\.m4s(?:$|[?#])/i.test(targetUrl)) return 'video/mp4';
     return 'video/mp2t';
   }
   return rawCt;
@@ -437,7 +448,7 @@ export default async function handler(req, res) {
   }
 
   if (req.method === 'HEAD') {
-    const ct = DISGUISED_TS_EXT_RE.test(effectiveUrl) ? 'video/mp2t' : upstreamCt || 'video/mp2t';
+    const ct = /\.(?:m4s|mp4|m4v)(?:$|[?#])/i.test(effectiveUrl) ? 'video/mp4' : DISGUISED_TS_EXT_RE.test(effectiveUrl) ? 'video/mp2t' : upstreamCt || 'video/mp2t';
     res.setHeader('Content-Type', ct);
     if (contentLength) res.setHeader('Content-Length', contentLength);
     res.setHeader('Accept-Ranges', 'bytes');
