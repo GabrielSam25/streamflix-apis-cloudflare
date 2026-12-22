@@ -285,6 +285,10 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
     ...(fonte.forceRelay ? { forceRelay: true } : {}),
     ...(fonte.resolvePage ? { resolvePage: true } : {}),
     ...(fonte.trusted ? { trusted: true } : {}),
+    ...(fonte._penalty != null ? { _penalty: fonte._penalty } : {}),
+    ...(fonte._probeReason ? { _probeReason: fonte._probeReason } : {}),
+    ...(fonte._fingerprint ? { _fingerprint: fonte._fingerprint } : {}),
+    ...(fonte._segProbe ? { _segProbe: fonte._segProbe } : {}),
     ...(fonte.noProxy ? { noProxy: true } : {}),
     ...(fonte.subtitles ? { subtitles: fonte.subtitles } : {}),
   };
@@ -396,63 +400,67 @@ function mp4Boxes(b) {
   return boxes;
 }
 
+// Analisa os primeiros bytes de uma fonte: kind real, moov, HEVC declarado,
+// fingerprint pra deduplicar. Sem rede: quem chama já tem os bytes.
+function analyzeStartBytes(bytes, ct, headers, baseUrl) {
+  const result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null };
+  const head = new TextDecoder().decode(bytes.subarray(0, 512)).replace(/^\uFEFF/, '').trimStart();
+  if (/^<(?:!doctype|html)/i.test(head) || String(ct || '').includes('text/html')) {
+    result.penalty = 80; result.reason = 'html_no_lugar_do_video';
+    return result;
+  }
+  if (head.startsWith('#EXTM3U')) {
+    result.kind = 'hls';
+    const text = new TextDecoder().decode(bytes);
+    const codecs = [...text.matchAll(/CODECS="([^"]+)"/gi)].map((m) => m[1].toLowerCase());
+    const segs = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    const segNames = segs.slice(0, 3).map((l) => {
+      try { return new URL(l, baseUrl).pathname.split('/').pop(); } catch { return l.split('?')[0].split('/').pop(); }
+    });
+    const totalSize = (headers.get('content-range') || '').split('/')[1] || headers.get('content-length') || '';
+    if (segNames.length) result.fingerprint = `hls:${totalSize}:${segNames.join('|')}`;
+    if (codecs.some((c) => /hvc1|hev1/.test(c))) {
+      result.penalty = 90; result.reason = 'hevc';
+    } else if (!codecs.length && segs.length) {
+      const initLine = text.match(/#EXT-X-MAP:URI="([^"]+)"/i);
+      try {
+        result.segProbe = new URL(initLine ? initLine[1] : segs[0], baseUrl).toString();
+      } catch { /* segmento ilegível */ }
+    }
+    return result;
+  }
+  if (bytes.length > 8 && String.fromCharCode(...bytes.subarray(4, 8)) === 'ftyp') {
+    result.kind = 'video';
+    const boxes = mp4Boxes(bytes);
+    const moov = boxes.find((x) => x.type === 'moov');
+    const mdat = boxes.find((x) => x.type === 'mdat');
+    const totalSize = Number((headers.get('content-range') || '').split('/')[1] || headers.get('content-length') || 0);
+    if (totalSize && moov) result.fingerprint = `mp4:${totalSize}:${moov.size}`;
+    if (moov && (!mdat || moov.at < mdat.at) && moov.size > 2 * 1024 * 1024) {
+      result.penalty = 70 + Math.min(30, Math.round(moov.size / (1024 * 1024)));
+      result.reason = `moov_${Math.round(moov.size / (1024 * 1024))}mb`;
+    } else if (mdat && !moov) {
+      result.penalty = 55; result.reason = 'moov_no_fim';
+    }
+  }
+  return result;
+}
+
 async function probeFonte(fonte) {
   const cacheKey = fonte.originalUrl || fonte.url;
   const hit = probeCache.get(cacheKey);
   if (hit && hit.exp > Date.now()) return hit.value;
-  const result = { penalty: 0, reason: null, kind: null, fingerprint: null };
+  let result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null };
   try {
     const r = await probeFetch(cacheKey, fonte, 65536);
     if (r.status >= 400) {
       result.penalty = 80; result.reason = `http_${r.status}`;
     } else {
-      const head = new TextDecoder().decode(r.bytes.subarray(0, 512)).replace(/^﻿/, '').trimStart();
-      if (/^<(?:!doctype|html)/i.test(head) || r.ct.includes('text/html')) {
-        result.penalty = 80; result.reason = 'html_no_lugar_do_video';
-      } else if (head.startsWith('#EXTM3U')) {
-        result.kind = 'hls';
-        const text = new TextDecoder().decode(r.bytes);
-        const codecs = [...text.matchAll(/CODECS="([^"]+)"/gi)].map((m) => m[1].toLowerCase());
-        const segs = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-        const segNames = segs.slice(0, 3).map((l) => {
-          try { return new URL(l, cacheKey).pathname.split('/').pop(); } catch { return l.split('?')[0].split('/').pop(); }
-        });
-        const totalSize = (r.headers.get('content-range') || '').split('/')[1] || r.headers.get('content-length') || '';
-        result.fingerprint = `hls:${totalSize}:${segNames.join('|')}`;
-        if (codecs.some((c) => /hvc1|hev1/.test(c))) {
-          result.penalty = 90; result.reason = 'hevc';
-        } else if (!codecs.length && segs.length) {
-          // Playlist de mídia sem CODECS: sonda o 1º segmento/init.
-          const segUrl = new URL(segs[0], cacheKey).toString();
-          const initLine = text.match(/#EXT-X-MAP:URI="([^"]+)"/i);
-          const target = initLine ? new URL(initLine[1], cacheKey).toString() : segUrl;
-          const sr = await probeFetch(target, fonte, 131072);
-          if (sr.status < 400) {
-            const asText = new TextDecoder('latin1').decode(sr.bytes);
-            if (/hvc1|hev1/.test(asText)) { result.penalty = 90; result.reason = 'hevc'; }
-            else if (sr.bytes[0] === 0x47 && tsVideoStreamType(sr.bytes) === 0x24) {
-              result.penalty = 90; result.reason = 'hevc';
-            }
-          }
-        }
-      } else if (r.bytes.length > 8 && String.fromCharCode(...r.bytes.subarray(4, 8)) === 'ftyp') {
-        result.kind = 'video';
-        const boxes = mp4Boxes(r.bytes);
-        const moov = boxes.find((x) => x.type === 'moov');
-        const mdat = boxes.find((x) => x.type === 'mdat');
-        const totalSize = Number((r.headers.get('content-range') || '').split('/')[1] || r.headers.get('content-length') || 0);
-        if (totalSize && moov) result.fingerprint = `mp4:${totalSize}:${moov.size}`;
-        if (moov && (!mdat || moov.at < mdat.at) && moov.size > 2 * 1024 * 1024) {
-          // Índice gigante antes do vídeo: o player baixa tudo isso antes do 1º frame.
-          result.penalty = 70 + Math.min(30, Math.round(moov.size / (1024 * 1024)));
-          result.reason = `moov_${Math.round(moov.size / (1024 * 1024))}mb`;
-        } else if (mdat && !moov) {
-          result.penalty = 55; result.reason = 'moov_no_fim';
-        }
-        if (r.status === 200 && totalSize > 50 * 1024 * 1024) {
-          result.penalty = Math.max(result.penalty, 60);
-          result.reason = result.reason || 'sem_range';
-        }
+      result = analyzeStartBytes(r.bytes, r.ct, r.headers, cacheKey);
+      const totalSize = Number((r.headers.get('content-range') || '').split('/')[1] || r.headers.get('content-length') || 0);
+      if (result.kind === 'video' && r.status === 200 && totalSize > 50 * 1024 * 1024) {
+        result.penalty = Math.max(result.penalty, 60);
+        result.reason = result.reason || 'sem_range';
       }
     }
   } catch (e) {
@@ -463,51 +471,13 @@ async function probeFonte(fonte) {
   return result;
 }
 
-async function validateStartability(list, selfFetch) {
+async function validateStartability(list) {
   if (list.length < 2) return list;
-  // A invocação do extract já gastou quase todo o orçamento de 50
-  // subrequests do plano grátis com os provedores. A sonda roda numa
-  // invocação separada do próprio Worker (service binding SELF), com
-  // orçamento próprio; sem SELF, sonda local mesmo.
-  if (selfFetch) {
-    try {
-      const payload = list.map((f) => ({
-        url: f.url, originalUrl: f.originalUrl, kind: f.kind,
-        referer: f.referer, origin: f.origin, forceRelay: f.forceRelay,
-      }));
-      const r = await selfFetch.fetch('https://internal/api/probe-sources', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${process.env.CRON_SECRET || ''}`,
-        },
-        body: JSON.stringify({ sources: payload }),
-      });
-      if (r.ok) {
-        const data = await r.json();
-        if (Array.isArray(data.probes) && data.probes.length === list.length) {
-          list.forEach((fonte, i) => {
-            const probe = data.probes[i] || {};
-            fonte._penalty = probe.penalty || 0;
-            if (probe.reason) fonte._probeReason = probe.reason;
-            if (probe.kind && fonte.kind !== probe.kind) fonte.kind = probe.kind;
-            fonte._fingerprint = probe.fingerprint || null;
-          });
-          const seenFp = new Set();
-          return list.filter((fonte) => {
-            if (!fonte._fingerprint) return true;
-            if (seenFp.has(fonte._fingerprint)) return false;
-            seenFp.add(fonte._fingerprint);
-            return true;
-          });
-        }
-      } else {
-        await r.body?.cancel?.().catch(() => {});
-      }
-    } catch { /* cai pra sonda local */ }
-  }
-  const queue = [...list];
-  const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+  // Orçamento de subrequests do plano grátis é curto: fontes de addon já
+  // foram sondadas no resolveStreamMedia sem custo extra; aqui só sondamos
+  // as demais do topo da fila (penalizar a frente já faz a boa subir).
+  const queue = list.filter((f) => f._penalty == null).slice(0, 8);
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
     while (queue.length) {
       const fonte = queue.shift();
       const probe = await probeFonte(fonte);
@@ -515,9 +485,23 @@ async function validateStartability(list, selfFetch) {
       if (probe.reason) fonte._probeReason = probe.reason;
       if (probe.kind && fonte.kind !== probe.kind) fonte.kind = probe.kind;
       fonte._fingerprint = probe.fingerprint;
+      if (probe.segProbe) fonte._segProbe = probe.segProbe;
     }
   });
   await Promise.all(workers);
+  const segQueue = list.filter((f) => f._segProbe && !f._penalty).slice(0, 4);
+  await Promise.all(segQueue.map(async (fonte) => {
+    try {
+      const sr = await probeFetch(fonte._segProbe, fonte, 131072);
+      if (sr.status < 400) {
+        const asText = new TextDecoder('latin1').decode(sr.bytes);
+        if (/hvc1|hev1/.test(asText) || (sr.bytes[0] === 0x47 && tsVideoStreamType(sr.bytes) === 0x24)) {
+          fonte._penalty = 90;
+          fonte._probeReason = 'hevc';
+        }
+      }
+    } catch { /* sem orçamento/resposta: mantém posição */ }
+  }));
   // Playlist/arquivo idêntico de outro provedor não ganha nova chance no player:
   // mantém só a primeira ocorrência (a lista já vem ordenada por qualidade).
   const seenFp = new Set();
@@ -529,26 +513,6 @@ async function validateStartability(list, selfFetch) {
   });
 }
 
-
-// Rota interna da sonda (invocação separada via SELF). Exige o mesmo
-// segredo do cron: sem ele, não vira sonda aberta pra terceiros.
-export async function probeSourcesHandler(req, res) {
-  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-  const secret = process.env.CRON_SECRET || '';
-  const auth = String(req.headers?.authorization || '');
-  if (!secret || auth !== `Bearer ${secret}`) return res.status(403).json({ error: 'Forbidden' });
-  const sources = Array.isArray(req.body?.sources) ? req.body.sources.slice(0, 30) : [];
-  const copies = sources.map((f) => ({ ...f }));
-  await validateStartability(copies, null);
-  return res.status(200).json({
-    probes: copies.map((f) => ({
-      penalty: f._penalty || 0,
-      reason: f._probeReason || null,
-      kind: f.kind || null,
-      fingerprint: f._fingerprint || null,
-    })),
-  });
-}
 
 // ============ REDEFLIX ============
 async function getRedeFlixSources(tmdb, type, season, episode, diag = {}) {
@@ -1192,7 +1156,7 @@ async function resolveStreamMedia(s) {
       Accept: '*/*',
       'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
       'Accept-Encoding': 'identity',
-      Range: 'bytes=0-2047',
+      Range: 'bytes=0-65535',
     };
     if (/stremio/i.test(headers['User-Agent'])) {
       headers['X-Stremio-Version'] = '4.4.168';
@@ -1216,7 +1180,7 @@ async function resolveStreamMedia(s) {
     if (!reader) return { ok: false };
     let chunks = [];
     let total = 0;
-    while (total < 512) {
+    while (total < 65536) {
       const { done, value } = await reader.read();
       if (done) break;
       if (value?.length) {
@@ -1226,7 +1190,8 @@ async function resolveStreamMedia(s) {
     }
     reader.cancel().catch(() => {});
     if (!total) return { ok: false };
-    const head = Buffer.concat(chunks).subarray(0, 512).toString('utf8').replace(/^\uFEFF/, '');
+    const allBytes = new Uint8Array(Buffer.concat(chunks).subarray(0, 65536));
+    const head = Buffer.from(allBytes.subarray(0, 512)).toString('utf8').replace(/^\uFEFF/, '');
     if (PROBE_HTML_RE.test(head) || /<html[\s>]/i.test(head) || SHIELD_HTML_RE.test(head)) return { ok: false };
     const finalUrl = r.url || s.url;
     const isHls = ct.includes('mpegurl') || head.trimStart().startsWith('#EXTM3U') || /\.m3u8(?:$|[?#])/i.test(finalUrl);
@@ -1239,11 +1204,17 @@ async function resolveStreamMedia(s) {
     try {
       shouldResolveUrl = FENIX_RESOLVE_HOST_RE.test(new URL(s.url).hostname);
     } catch {}
+    // Mesma leitura serve de sonda de iniciabilidade, sem subrequest novo.
+    const probe = analyzeStartBytes(allBytes, ct, r.headers, finalUrl);
     return {
       ok: true,
       url: shouldResolveUrl ? finalUrl : s.url,
-      kind: isHls ? 'hls' : 'video',
+      kind: probe.kind || (isHls ? 'hls' : 'video'),
       resolved: shouldResolveUrl && finalUrl !== s.url,
+      _penalty: probe.penalty,
+      ...(probe.reason ? { _probeReason: probe.reason } : {}),
+      ...(probe.fingerprint ? { _fingerprint: probe.fingerprint } : {}),
+      ...(probe.segProbe ? { _segProbe: probe.segProbe } : {}),
     };
   } catch {
     // Timeout/rede: não dá para confirmar. Mantém o stream com a URL original;
@@ -1396,6 +1367,10 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
           ...s,
           url: r.url || s.url,
           ...(r.kind ? { kind: r.kind } : {}),
+          ...(r._penalty != null ? { _penalty: r._penalty } : {}),
+          ...(r._probeReason ? { _probeReason: r._probeReason } : {}),
+          ...(r._fingerprint ? { _fingerprint: r._fingerprint } : {}),
+          ...(r._segProbe ? { _segProbe: r._segProbe } : {}),
         });
         return;
       }
@@ -3232,7 +3207,7 @@ export default async function handler(req, res) {
 
     // Valida iniciabilidade (moov gigante, HEVC, kind trocado, duplicata)
     // e reordena: penalidade desce a fonte, nunca remove.
-    const validated = await validateStartability(uniqueDirect, req.selfFetch);
+    const validated = await validateStartability(uniqueDirect);
     validated.sort((a, b) => {
       const qScore = (q) => (q === '4K' ? 40 : q === '1080p' ? 30 : q === '720p' ? 20 : 10);
       const scoreA = (a.dub ? 100 : 0) + qScore(a.quality) - (a._penalty || 0);
@@ -3244,6 +3219,7 @@ export default async function handler(req, res) {
       delete fonte._penalty;
       delete fonte._probeReason;
       delete fonte._fingerprint;
+      delete fonte._segProbe;
     }
 
     // ?order=arrival: fontes na ordem em que chegaram (1ª resposta primeiro), sem reordenar por qualidade.
