@@ -290,6 +290,204 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
   };
 }
 
+
+// ============ VALIDAÇÃO DE INICIABILIDADE ============
+// A fila era ordenada só por qualidade/dub: MP4 com moov gigante, HEVC,
+// kind trocado e playlist duplicada ocupavam a frente e o player gastava
+// o timeout de troca em cada uma sem nunca iniciar. Aqui cada fonte recebe
+// uma sonda barata (Range pequeno, timeout curto, cache de 5 min) e uma
+// penalidade de ranking. Nada é removido: fonte ruim só desce na fila.
+const probeCache = new Map();
+const PROBE_TTL_MS = 5 * 60 * 1000;
+const START_PROBE_TIMEOUT_MS = 2500;
+
+async function readCapped(res, cap) {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < cap) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value?.length) { chunks.push(value); total += value.length; }
+    }
+  } catch { /* corpo cortado: usa o que veio */ }
+  reader.cancel().catch(() => {});
+  const out = new Uint8Array(Math.min(total, cap));
+  let off = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.length, out.length - off);
+    if (take <= 0) break;
+    out.set(c.subarray(0, take), off);
+    off += take;
+  }
+  return out;
+}
+
+async function probeFetch(url, fonte, cap) {
+  const headers = { 'User-Agent': BROWSER_UA, Accept: '*/*', Range: `bytes=0-${cap - 1}` };
+  try {
+    const proxied = new URL(fonte.url);
+    const ua = proxied.searchParams.get('ua');
+    if (ua) headers['User-Agent'] = ua;
+  } catch { /* url direta */ }
+  if (fonte.referer) headers.Referer = fonte.referer;
+  if (fonte.origin) headers.Origin = fonte.origin;
+  const { res } = await rfetchTracked(url, { headers }, {
+    directTimeoutMs: START_PROBE_TIMEOUT_MS,
+    relayTimeoutMs: START_PROBE_TIMEOUT_MS,
+    forceRelay: !!fonte.forceRelay,
+  });
+  const bytes = res.status < 400 ? await readCapped(res, cap) : new Uint8Array(0);
+  if (res.status >= 400) res.body?.cancel?.().catch(() => {});
+  return { status: res.status, ct: (res.headers.get('content-type') || '').toLowerCase(), headers: res.headers, bytes };
+}
+
+// Tipo de stream de vídeo num segmento TS via PAT/PMT: 0x24 = HEVC, 0x1b = AVC.
+function tsVideoStreamType(b) {
+  let pmtPid = null;
+  for (let o = 0; o + 188 <= b.length; o += 188) {
+    if (b[o] !== 0x47) continue;
+    const pid = ((b[o + 1] & 0x1f) << 8) | b[o + 2];
+    const pusi = !!(b[o + 1] & 0x40);
+    const afc = (b[o + 3] >> 4) & 3;
+    let off = o + 4;
+    if (afc === 2 || afc === 3) off += 1 + b[off];
+    if (afc === 0 || off >= o + 188 || !pusi) continue;
+    const p = off + 1 + b[off];
+    if (p + 12 >= o + 188) continue;
+    if (pid === 0 && b[p] === 0x00) {
+      const secLen = ((b[p + 1] & 0x0f) << 8) | b[p + 2];
+      const end = Math.min(p + 3 + secLen - 4, o + 188);
+      for (let q = p + 8; q + 4 <= end; q += 4) {
+        const prog = (b[q] << 8) | b[q + 1];
+        if (prog) { pmtPid = ((b[q + 2] & 0x1f) << 8) | b[q + 3]; break; }
+      }
+    } else if (pmtPid != null && pid === pmtPid && b[p] === 0x02) {
+      const secLen = ((b[p + 1] & 0x0f) << 8) | b[p + 2];
+      const progInfo = ((b[p + 10] & 0x0f) << 8) | b[p + 11];
+      let q = p + 12 + progInfo;
+      const end = Math.min(p + 3 + secLen - 4, o + 188);
+      while (q + 5 <= end) {
+        const type = b[q];
+        if (type === 0x24 || type === 0x1b) return type;
+        const esInfo = ((b[q + 3] & 0x0f) << 8) | b[q + 4];
+        q += 5 + esInfo;
+      }
+    }
+  }
+  return null;
+}
+
+function mp4Boxes(b) {
+  const boxes = [];
+  let o = 0;
+  while (o + 8 <= b.length && boxes.length < 8) {
+    let size = (b[o] * 2 ** 24) + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3];
+    const type = String.fromCharCode(b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+    if (size === 1 && o + 16 <= b.length) {
+      size = Number(BigInt('0x' + [...b.subarray(o + 8, o + 16)].map((x) => x.toString(16).padStart(2, '0')).join('')));
+    }
+    if (!/^[a-zA-Z0-9 ]{4}$/.test(type) || size < 8) break;
+    boxes.push({ type, size, at: o });
+    o += size;
+  }
+  return boxes;
+}
+
+async function probeFonte(fonte) {
+  const cacheKey = fonte.originalUrl || fonte.url;
+  const hit = probeCache.get(cacheKey);
+  if (hit && hit.exp > Date.now()) return hit.value;
+  const result = { penalty: 0, reason: null, kind: null, fingerprint: null };
+  try {
+    const r = await probeFetch(cacheKey, fonte, 65536);
+    if (r.status >= 400) {
+      result.penalty = 80; result.reason = `http_${r.status}`;
+    } else {
+      const head = new TextDecoder().decode(r.bytes.subarray(0, 512)).replace(/^﻿/, '').trimStart();
+      if (/^<(?:!doctype|html)/i.test(head) || r.ct.includes('text/html')) {
+        result.penalty = 80; result.reason = 'html_no_lugar_do_video';
+      } else if (head.startsWith('#EXTM3U')) {
+        result.kind = 'hls';
+        const text = new TextDecoder().decode(r.bytes);
+        const codecs = [...text.matchAll(/CODECS="([^"]+)"/gi)].map((m) => m[1].toLowerCase());
+        const segs = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+        const segNames = segs.slice(0, 3).map((l) => {
+          try { return new URL(l, cacheKey).pathname.split('/').pop(); } catch { return l.split('?')[0].split('/').pop(); }
+        });
+        const totalSize = (r.headers.get('content-range') || '').split('/')[1] || r.headers.get('content-length') || '';
+        result.fingerprint = `hls:${totalSize}:${segNames.join('|')}`;
+        if (codecs.some((c) => /hvc1|hev1/.test(c))) {
+          result.penalty = 90; result.reason = 'hevc';
+        } else if (!codecs.length && segs.length) {
+          // Playlist de mídia sem CODECS: sonda o 1º segmento/init.
+          const segUrl = new URL(segs[0], cacheKey).toString();
+          const initLine = text.match(/#EXT-X-MAP:URI="([^"]+)"/i);
+          const target = initLine ? new URL(initLine[1], cacheKey).toString() : segUrl;
+          const sr = await probeFetch(target, fonte, 131072);
+          if (sr.status < 400) {
+            const asText = new TextDecoder('latin1').decode(sr.bytes);
+            if (/hvc1|hev1/.test(asText)) { result.penalty = 90; result.reason = 'hevc'; }
+            else if (sr.bytes[0] === 0x47 && tsVideoStreamType(sr.bytes) === 0x24) {
+              result.penalty = 90; result.reason = 'hevc';
+            }
+          }
+        }
+      } else if (r.bytes.length > 8 && String.fromCharCode(...r.bytes.subarray(4, 8)) === 'ftyp') {
+        result.kind = 'video';
+        const boxes = mp4Boxes(r.bytes);
+        const moov = boxes.find((x) => x.type === 'moov');
+        const mdat = boxes.find((x) => x.type === 'mdat');
+        const totalSize = Number((r.headers.get('content-range') || '').split('/')[1] || r.headers.get('content-length') || 0);
+        if (totalSize && moov) result.fingerprint = `mp4:${totalSize}:${moov.size}`;
+        if (moov && (!mdat || moov.at < mdat.at) && moov.size > 2 * 1024 * 1024) {
+          // Índice gigante antes do vídeo: o player baixa tudo isso antes do 1º frame.
+          result.penalty = 70 + Math.min(30, Math.round(moov.size / (1024 * 1024)));
+          result.reason = `moov_${Math.round(moov.size / (1024 * 1024))}mb`;
+        } else if (mdat && !moov) {
+          result.penalty = 55; result.reason = 'moov_no_fim';
+        }
+        if (r.status === 200 && totalSize > 50 * 1024 * 1024) {
+          result.penalty = Math.max(result.penalty, 60);
+          result.reason = result.reason || 'sem_range';
+        }
+      }
+    }
+  } catch {
+    result.penalty = 15; result.reason = 'sonda_sem_resposta';
+  }
+  if (probeCache.size > 400) probeCache.clear();
+  probeCache.set(cacheKey, { exp: Date.now() + PROBE_TTL_MS, value: result });
+  return result;
+}
+
+async function validateStartability(list) {
+  if (list.length < 2) return list;
+  const queue = [...list];
+  const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+    while (queue.length) {
+      const fonte = queue.shift();
+      const probe = await probeFonte(fonte);
+      fonte._penalty = probe.penalty;
+      if (probe.reason) fonte._probeReason = probe.reason;
+      if (probe.kind && fonte.kind !== probe.kind) fonte.kind = probe.kind;
+      fonte._fingerprint = probe.fingerprint;
+    }
+  });
+  await Promise.all(workers);
+  // Playlist/arquivo idêntico de outro provedor não ganha nova chance no player:
+  // mantém só a primeira ocorrência (a lista já vem ordenada por qualidade).
+  const seenFp = new Set();
+  return list.filter((fonte) => {
+    if (!fonte._fingerprint) return true;
+    if (seenFp.has(fonte._fingerprint)) return false;
+    seenFp.add(fonte._fingerprint);
+    return true;
+  });
+}
+
 // ============ REDEFLIX ============
 async function getRedeFlixSources(tmdb, type, season, episode, diag = {}) {
   if (!tmdb) { diag.status = 'sem_tmdb'; return []; }
@@ -2970,15 +3168,31 @@ export default async function handler(req, res) {
 
     sortByQuality(uniqueDirect);
 
+    // Valida iniciabilidade (moov gigante, HEVC, kind trocado, duplicata)
+    // e reordena: penalidade desce a fonte, nunca remove.
+    const validated = await validateStartability(uniqueDirect);
+    validated.sort((a, b) => {
+      const qScore = (q) => (q === '4K' ? 40 : q === '1080p' ? 30 : q === '720p' ? 20 : 10);
+      const scoreA = (a.dub ? 100 : 0) + qScore(a.quality) - (a._penalty || 0);
+      const scoreB = (b.dub ? 100 : 0) + qScore(b.quality) - (b._penalty || 0);
+      return scoreB - scoreA;
+    });
+    for (const fonte of validated) {
+      if (fonte._probeReason) fonte.probe = fonte._probeReason;
+      delete fonte._penalty;
+      delete fonte._probeReason;
+      delete fonte._fingerprint;
+    }
+
     // ?order=arrival: fontes na ordem em que chegaram (1ª resposta primeiro), sem reordenar por qualidade.
     const orderMode = String(query.order || '').toLowerCase() === 'arrival' ? 'arrival' : 'quality';
     if (orderMode === 'arrival') {
       const byArrival = (a, b) => ((a.arrival_ms ?? 1e9) - (b.arrival_ms ?? 1e9))
         || ((a.provider_rank ?? 0) - (b.provider_rank ?? 0));
-      uniqueDirect.sort(byArrival);
+      validated.sort(byArrival);
     }
 
-    const allServers = uniqueDirect;
+    const allServers = validated;
 
     return res.status(200).json({
       success: true,
