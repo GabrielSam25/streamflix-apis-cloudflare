@@ -463,8 +463,49 @@ async function probeFonte(fonte) {
   return result;
 }
 
-async function validateStartability(list) {
+async function validateStartability(list, selfFetch) {
   if (list.length < 2) return list;
+  // A invocação do extract já gastou quase todo o orçamento de 50
+  // subrequests do plano grátis com os provedores. A sonda roda numa
+  // invocação separada do próprio Worker (service binding SELF), com
+  // orçamento próprio; sem SELF, sonda local mesmo.
+  if (selfFetch) {
+    try {
+      const payload = list.map((f) => ({
+        url: f.url, originalUrl: f.originalUrl, kind: f.kind,
+        referer: f.referer, origin: f.origin, forceRelay: f.forceRelay,
+      }));
+      const r = await selfFetch.fetch('https://internal/api/probe-sources', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${process.env.CRON_SECRET || ''}`,
+        },
+        body: JSON.stringify({ sources: payload }),
+      });
+      if (r.ok) {
+        const data = await r.json();
+        if (Array.isArray(data.probes) && data.probes.length === list.length) {
+          list.forEach((fonte, i) => {
+            const probe = data.probes[i] || {};
+            fonte._penalty = probe.penalty || 0;
+            if (probe.reason) fonte._probeReason = probe.reason;
+            if (probe.kind && fonte.kind !== probe.kind) fonte.kind = probe.kind;
+            fonte._fingerprint = probe.fingerprint || null;
+          });
+          const seenFp = new Set();
+          return list.filter((fonte) => {
+            if (!fonte._fingerprint) return true;
+            if (seenFp.has(fonte._fingerprint)) return false;
+            seenFp.add(fonte._fingerprint);
+            return true;
+          });
+        }
+      } else {
+        await r.body?.cancel?.().catch(() => {});
+      }
+    } catch { /* cai pra sonda local */ }
+  }
   const queue = [...list];
   const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
     while (queue.length) {
@@ -485,6 +526,27 @@ async function validateStartability(list) {
     if (seenFp.has(fonte._fingerprint)) return false;
     seenFp.add(fonte._fingerprint);
     return true;
+  });
+}
+
+
+// Rota interna da sonda (invocação separada via SELF). Exige o mesmo
+// segredo do cron: sem ele, não vira sonda aberta pra terceiros.
+export async function probeSourcesHandler(req, res) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+  const secret = process.env.CRON_SECRET || '';
+  const auth = String(req.headers?.authorization || '');
+  if (!secret || auth !== `Bearer ${secret}`) return res.status(403).json({ error: 'Forbidden' });
+  const sources = Array.isArray(req.body?.sources) ? req.body.sources.slice(0, 30) : [];
+  const copies = sources.map((f) => ({ ...f }));
+  await validateStartability(copies, null);
+  return res.status(200).json({
+    probes: copies.map((f) => ({
+      penalty: f._penalty || 0,
+      reason: f._probeReason || null,
+      kind: f.kind || null,
+      fingerprint: f._fingerprint || null,
+    })),
   });
 }
 
@@ -3170,7 +3232,7 @@ export default async function handler(req, res) {
 
     // Valida iniciabilidade (moov gigante, HEVC, kind trocado, duplicata)
     // e reordena: penalidade desce a fonte, nunca remove.
-    const validated = await validateStartability(uniqueDirect);
+    const validated = await validateStartability(uniqueDirect, req.selfFetch);
     validated.sort((a, b) => {
       const qScore = (q) => (q === '4K' ? 40 : q === '1080p' ? 30 : q === '720p' ? 20 : 10);
       const scoreA = (a.dub ? 100 : 0) + qScore(a.quality) - (a._penalty || 0);
