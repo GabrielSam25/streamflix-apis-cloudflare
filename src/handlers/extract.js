@@ -15,7 +15,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // tem teto próprio e uma reserva fica intocada para a sonda. Quem chega
 // depois do teto recebe erro de orçamento na hora, sem gastar subrequest.
 // Margem abaixo de 50 cobre redirects seguidos pelo fetch.
-const SUBREQUEST_BUDGET = Math.max(10, Number(process.env.SUBREQUEST_BUDGET || 44));
+const SUBREQUEST_BUDGET = Math.max(10, Number(process.env.SUBREQUEST_BUDGET || 46));
 const PROBE_RESERVE = Math.max(1, Math.min(16, Number(process.env.PROBE_SUBREQUEST_RESERVE || 8)));
 const subreqALS = new AsyncLocalStorage();
 
@@ -30,7 +30,10 @@ function createSubrequestBudget() {
   };
 }
 
-// kind: 'provider' (provedores/addons/resolve/TMDB/relay) ou 'probe' (sonda).
+// kind: 'provider' (descoberta essencial: provedores/addons/TMDB),
+// 'optional' (resolve de addon e relay de reserva: só gasta se sobrar
+// folga para a descoberta essencial de quem ainda não chegou) ou
+// 'probe' (sonda, usa a reserva).
 // Retorna false sem gastar nada quando o teto da fase já foi atingido.
 function claimSubrequest(kind = 'provider', probeAllowance = null) {
   const ctx = subreqALS.getStore();
@@ -42,7 +45,8 @@ function claimSubrequest(kind = 'provider', probeAllowance = null) {
     ctx.used++;
     return true;
   }
-  if (ctx.used >= ctx.providerCap) { ctx.denied++; return false; }
+  const cap = kind === 'optional' ? Math.max(1, ctx.providerCap - 12) : ctx.providerCap;
+  if (ctx.used >= cap) { ctx.denied++; return false; }
   ctx.used++;
   return true;
 }
@@ -171,8 +175,8 @@ async function rfetchTracked(url, init = {}, opts = {}) {
   const { relay = true, forceRelay = false } = opts;
   const directTimeoutMs = Math.min(opts.directTimeoutMs ?? RELAY_DIRECT_TIMEOUT_MS, DIRECT_MAX_MS);
   const relayTimeoutMs = Math.min(opts.relayTimeoutMs ?? RELAY_TIMEOUT_MS, RELAY_MAX_MS);
-  const runFetch = async (target, timeoutMs, extraHeaders = {}) => {
-    if (!claimSubrequest('provider')) return { ok: false, error: 'subrequest_budget', budget: true };
+  const runFetch = async (target, timeoutMs, extraHeaders = {}, kind = 'provider') => {
+    if (!claimSubrequest(kind)) return { ok: false, error: 'subrequest_budget', budget: true };
     const c = new AbortController();
     const t = setTimeout(() => c.abort(), timeoutMs);
     try {
@@ -196,14 +200,14 @@ async function rfetchTracked(url, init = {}, opts = {}) {
       throw new Error(direct.error || 'network');
     }
   }
-  const rr = await runFetch(buildRelayTarget(url), relayTimeoutMs, RELAY_KEY ? { 'x-relay-key': RELAY_KEY } : {});
+  const rr = await runFetch(buildRelayTarget(url), relayTimeoutMs, RELAY_KEY ? { 'x-relay-key': RELAY_KEY } : {}, relayFirst ? 'provider' : 'optional');
   if (rr.ok) {
     if (direct?.ok) direct.res.body?.cancel?.().catch(() => {});
     return { res: rr.res, via: 'relay' };
   }
   if (direct?.ok) return { res: direct.res, via: 'direct' };
   if (relayFirst) {
-    const d = await runFetch(url, directTimeoutMs);
+    const d = await runFetch(url, directTimeoutMs, {}, 'optional');
     if (d.ok) return { res: d.res, via: 'direct' };
   }
   throw new Error(rr.error || 'relay-error');
@@ -973,7 +977,7 @@ async function resolveStreamMedia(s) {
     if (/stremio/i.test(headers['User-Agent'])) { headers['X-Stremio-Version'] = '4.4.168'; headers['X-Stremio-Platform'] = 'web'; }
     if (s.referer) headers.Referer = s.referer;
     if (s.origin) headers.Origin = s.origin;
-    if (!claimSubrequest('provider')) return { ok: false, soft: true };
+    if (!claimSubrequest('optional')) return { ok: false, soft: true };
     const r = await fetch(s.url, { method: 'GET', redirect: 'follow', headers, signal: c.signal });
     if (!r.ok) { await r.body?.cancel?.().catch(() => {}); return { ok: false }; }
     const ct = String(r.headers.get('content-type') || '').toLowerCase();
