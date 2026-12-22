@@ -4,6 +4,57 @@
 // cache curto nos grupos rápidos, TMDB opcional, timings por provedor e arrival_ms por fonte.
 
 export const config = { maxDuration: 30 };
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// ============ ORÇAMENTO GLOBAL DE SUBREQUESTS ============
+// Plano grátis do Workers: 50 subrequests por invocação. Sem orçamento,
+// os provedores/addons consomem tudo e a sonda de iniciabilidade estoura
+// ("Too many subrequests"). Aqui cada fetch real (provedor, addon, resolve,
+// TMDB, relay) reivindica 1 crédito ANTES de sair; a fase de provedores
+// tem teto próprio e uma reserva fica intocada para a sonda. Quem chega
+// depois do teto recebe erro de orçamento na hora, sem gastar subrequest.
+// Margem abaixo de 50 cobre redirects seguidos pelo fetch.
+const SUBREQUEST_BUDGET = Math.max(10, Number(process.env.SUBREQUEST_BUDGET || 44));
+const PROBE_RESERVE = Math.max(1, Math.min(16, Number(process.env.PROBE_SUBREQUEST_RESERVE || 8)));
+const subreqALS = new AsyncLocalStorage();
+
+function createSubrequestBudget() {
+  return {
+    budget: SUBREQUEST_BUDGET,
+    reserve: PROBE_RESERVE,
+    providerCap: Math.max(1, SUBREQUEST_BUDGET - PROBE_RESERVE),
+    used: 0,
+    probeUsed: 0,
+    denied: 0,
+  };
+}
+
+// kind: 'provider' (provedores/addons/resolve/TMDB/relay) ou 'probe' (sonda).
+// Retorna false sem gastar nada quando o teto da fase já foi atingido.
+function claimSubrequest(kind = 'provider', probeAllowance = null) {
+  const ctx = subreqALS.getStore();
+  if (!ctx) return true; // fora do handler (teste local): sem orçamento
+  if (kind === 'probe') {
+    const allowance = probeAllowance == null ? ctx.reserve : probeAllowance;
+    if (ctx.probeUsed >= allowance || ctx.used >= ctx.budget) { ctx.denied++; return false; }
+    ctx.probeUsed++;
+    ctx.used++;
+    return true;
+  }
+  if (ctx.used >= ctx.providerCap) { ctx.denied++; return false; }
+  ctx.used++;
+  return true;
+}
+
+function subrequestDiag() {
+  const ctx = subreqALS.getStore();
+  if (!ctx) return null;
+  return {
+    used: ctx.used, budget: ctx.budget, provider_cap: ctx.providerCap,
+    probe_used: ctx.probeUsed, probe_reserve: ctx.reserve, denied: ctx.denied,
+  };
+}
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const STREMIO_UA = 'Stremio/4.4.168';
 const STREMIO_HEADERS = {
@@ -121,6 +172,7 @@ async function rfetchTracked(url, init = {}, opts = {}) {
   const directTimeoutMs = Math.min(opts.directTimeoutMs ?? RELAY_DIRECT_TIMEOUT_MS, DIRECT_MAX_MS);
   const relayTimeoutMs = Math.min(opts.relayTimeoutMs ?? RELAY_TIMEOUT_MS, RELAY_MAX_MS);
   const runFetch = async (target, timeoutMs, extraHeaders = {}) => {
+    if (!claimSubrequest('provider')) return { ok: false, error: 'subrequest_budget', budget: true };
     const c = new AbortController();
     const t = setTimeout(() => c.abort(), timeoutMs);
     try {
@@ -139,7 +191,8 @@ async function rfetchTracked(url, init = {}, opts = {}) {
     direct = await runFetch(url, directTimeoutMs);
     if (direct.ok) {
       if (direct.res.ok || !canRelay || !RELAY_RETRY_STATUS.has(direct.res.status)) return { res: direct.res, via: 'direct' };
-    } else if (!canRelay) {
+    } else if (!canRelay || direct.budget) {
+      // Orçamento estourado: tentar o relay só gastaria outro crédito negado.
       throw new Error(direct.error || 'network');
     }
   }
@@ -229,7 +282,10 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
 // ============ VALIDAÇÃO DE INICIABILIDADE (OTIMIZADA) ============
 const probeCache = new Map();
 const PROBE_TTL_MS = 5 * 60 * 1000;
-const START_PROBE_TIMEOUT_MS = 2500;
+const START_PROBE_TIMEOUT_MS = 1600;
+const PROBE_RACE_DEADLINE_MS = 2200;
+const PROBE_CONCURRENCY = 4;
+const PROBE_MAX_CANDIDATES = 8;
 
 async function readCapped(res, cap) {
   if (!res.body) return new Uint8Array(0);
@@ -255,7 +311,15 @@ async function readCapped(res, cap) {
   return out;
 }
 
-async function probeFetch(url, fonte, cap) {
+async function probeFetch(url, fonte, cap, probeAllowance = null, timeoutMs = START_PROBE_TIMEOUT_MS) {
+  // Um único fetch por sonda = um único crédito do orçamento. Sem a
+  // tentativa direta+relay do rfetchTracked, que dobrava o gasto e
+  // estourava o limite. Fonte que exige relay vai direto pelo relay.
+  if (!claimSubrequest('probe', probeAllowance)) {
+    const e = new Error('subrequest_budget');
+    e.budget = true;
+    throw e;
+  }
   const headers = { 'User-Agent': BROWSER_UA, Accept: '*/*', Range: `bytes=0-${cap - 1}` };
   try {
     const proxied = new URL(fonte.url);
@@ -264,11 +328,17 @@ async function probeFetch(url, fonte, cap) {
   } catch { /* url direta */ }
   if (fonte.referer) headers.Referer = fonte.referer;
   if (fonte.origin) headers.Origin = fonte.origin;
-  const { res } = await rfetchTracked(url, { headers }, {
-    directTimeoutMs: START_PROBE_TIMEOUT_MS,
-    relayTimeoutMs: START_PROBE_TIMEOUT_MS,
-    forceRelay: !!fonte.forceRelay,
-  });
+  const useRelay = !!(fonte.forceRelay && RELAY_URL);
+  const target = useRelay ? buildRelayTarget(url) : url;
+  if (useRelay && RELAY_KEY) headers['x-relay-key'] = RELAY_KEY;
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), Math.max(300, timeoutMs));
+  let res;
+  try {
+    res = await fetch(target, { headers, redirect: 'follow', signal: c.signal });
+  } finally {
+    clearTimeout(t);
+  }
   const bytes = res.status < 400 ? await readCapped(res, cap) : new Uint8Array(0);
   if (res.status >= 400) res.body?.cancel?.().catch(() => {});
   return { status: res.status, ct: (res.headers.get('content-type') || '').toLowerCase(), headers: res.headers, bytes };
@@ -367,13 +437,18 @@ function analyzeStartBytes(bytes, ct, headers, baseUrl) {
   return result;
 }
 
-async function probeFonte(fonte) {
+function cachedProbe(fonte) {
+  const hit = probeCache.get(fonte.originalUrl || fonte.url);
+  return hit && hit.exp > Date.now() ? hit.value : null;
+}
+
+async function probeFonte(fonte, probeAllowance = null, timeoutMs = START_PROBE_TIMEOUT_MS) {
   const cacheKey = fonte.originalUrl || fonte.url;
-  const hit = probeCache.get(cacheKey);
-  if (hit && hit.exp > Date.now()) return hit.value;
+  const hit = cachedProbe(fonte);
+  if (hit) return hit;
   let result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null };
   try {
-    const r = await probeFetch(cacheKey, fonte, 65536);
+    const r = await probeFetch(cacheKey, fonte, 65536, probeAllowance, timeoutMs);
     if (r.status >= 400) {
       result.penalty = 80; result.reason = `http_${r.status}`;
     } else {
@@ -384,41 +459,100 @@ async function probeFonte(fonte) {
         result.reason = result.reason || 'sem_range';
       }
     }
-  } catch (e) {
-    result.penalty = 25; result.reason = `sonda_erro:${String(e?.message || e).slice(0, 80)}`;
+  } catch {
+    // Erro de sonda (timeout, orçamento, rede, limite do Worker) nunca é
+    // exposto ao cliente: a fonte fica simplesmente não verificada.
+    return { penalty: 25, reason: 'nao_verificada', kind: null, fingerprint: null, segProbe: null, unverified: true };
   }
-  if (!String(result.reason || '').startsWith('sonda_erro')) {
-    if (probeCache.size > 400) probeCache.clear();
-    probeCache.set(cacheKey, { exp: Date.now() + PROBE_TTL_MS, value: result });
-  }
+  if (probeCache.size > 400) probeCache.clear();
+  probeCache.set(cacheKey, { exp: Date.now() + PROBE_TTL_MS, value: result });
   return result;
 }
 
 // ==========================================================
-// ALTERAÇÃO PRINCIPAL: Loop interrompido ao encontrar fonte válida
+// SONDA EM CORRIDA: vale para quem responder primeiro.
+// Candidatas são as não verificadas em melhor posição atual (a lista já
+// vem ordenada por dublagem/qualidade), com diversidade de provedor na
+// frente para não gastar a reserva sondando o mesmo provedor repetido.
+// Um pool pequeno dispara sondas em paralelo; cada uma custa 1 crédito
+// da reserva e tem timeout curto. Quem responde dentro do prazo ganha
+// veredito (e sobe ou desce no ranking); quem não responde, ou nem chega
+// a ser sondado por falta de crédito, fica como não verificado.
 // ==========================================================
-async function validateStartability(list) {
+async function validateStartability(list, { complete = false } = {}) {
   if (list.length < 2) return list;
-  
-  // Orçamento de subrequests do plano grátis é extremamente curto (50 no total).
-  // Sondamos no máximo 2 fontes do topo da fila. Se a primeira for válida, paramos.
-  const queue = list.filter((f) => f._penalty == null).slice(0, 2);
-  
-  for (const fonte of queue) {
-    const probe = await probeFonte(fonte);
+
+  const applyProbe = (fonte, probe) => {
     fonte._penalty = probe.penalty;
     if (probe.reason) fonte._probeReason = probe.reason;
     if (probe.kind && fonte.kind !== probe.kind) fonte.kind = probe.kind;
     fonte._fingerprint = probe.fingerprint;
     if (probe.segProbe) fonte._segProbe = probe.segProbe;
-    
-    // Se a fonte for válida (penalidade baixa, ex: < 30), interrompemos o loop 
-    // imediatamente para não gastar mais subrequests com sondagens.
-    if (probe.penalty < 30) {
-      break; 
-    }
+  };
+
+  // Cache é grátis: aplica em todas as não verificadas sem gastar crédito
+  // nem vaga na corrida.
+  for (const fonte of list) {
+    if (fonte._penalty != null) continue;
+    const hit = cachedProbe(fonte);
+    if (hit) applyProbe(fonte, hit);
   }
-  
+
+  const ctx = subreqALS.getStore();
+  // Com provedores ainda rodando em background, a sonda só pode usar a
+  // reserva intocada. Com tudo encerrado, pode usar o que sobrou do teto.
+  const probeAllowance = !ctx
+    ? PROBE_MAX_CANDIDATES
+    : complete
+      ? Math.max(0, ctx.budget - ctx.used)
+      : ctx.reserve;
+
+  // Só sonda quem pode disputar o topo: se já há fonte verificada boa,
+  // candidata que nem verificada alcançaria a nota dela (com folga de um
+  // degrau de qualidade) não gasta crédito nem segura a resposta.
+  const qScore = (q) => (q === '4K' ? 40 : q === '1080p' ? 30 : q === '720p' ? 20 : 10);
+  const potential = (f) => (f.dub ? 100 : 0) + qScore(f.quality);
+  const verifiedScores = list
+    .filter((f) => f._penalty != null && f._penalty < 30)
+    .map((f) => potential(f) - f._penalty);
+  const bestVerified = verifiedScores.length ? Math.max(...verifiedScores) : null;
+  const unverified = list.filter((f) => f._penalty == null
+    && (bestVerified == null || potential(f) >= bestVerified - 10));
+  const seenProvider = new Set();
+  const firstOfProvider = [];
+  const repeats = [];
+  for (const fonte of unverified) {
+    const key = String(fonte.provider || fonte.name || '');
+    if (seenProvider.has(key)) repeats.push(fonte);
+    else { seenProvider.add(key); firstOfProvider.push(fonte); }
+  }
+  const queue = [...firstOfProvider, ...repeats].slice(0, PROBE_MAX_CANDIDATES);
+
+  if (probeAllowance > 0 && queue.length) {
+    const deadline = Date.now() + PROBE_RACE_DEADLINE_MS;
+    let next = 0;
+    const worker = async () => {
+      while (next < queue.length) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 250) return;
+        const fonte = queue[next++];
+        const probe = await probeFonte(
+          fonte,
+          probeAllowance,
+          Math.min(START_PROBE_TIMEOUT_MS, remaining),
+        );
+        // Só aplica se respondeu dentro do prazo da corrida; sonda lenta
+        // que estourou o deadline não segura a resposta nem ganha veredito.
+        if (Date.now() <= deadline + 250) applyProbe(fonte, probe);
+      }
+    };
+    const lanes = Math.max(1, Math.min(PROBE_CONCURRENCY, probeAllowance, queue.length));
+    await Promise.race([
+      Promise.all(Array.from({ length: lanes }, () => worker())),
+      new Promise((resolve) => setTimeout(resolve, PROBE_RACE_DEADLINE_MS + 300)),
+    ]);
+  }
+
   // Fonte que não deu pra verificar não pode furar a fila na frente de
   // fonte verificada: penalidade padrão de não verificada.
   for (const fonte of list) {
@@ -427,11 +561,7 @@ async function validateStartability(list) {
       fonte._probeReason = 'nao_verificada';
     }
   }
-  
-  // REMOVIDO: A segunda fila de sondagem de segmento (segQueue) consumia 
-  // subrequests preciosos. Confiaremos na sonda inicial para manter o 
-  // total de requisições bem abaixo do limite de 50 do Cloudflare Free.
-  
+
   // Playlist/arquivo idêntico de outro provedor não ganha nova chance no player:
   // mantém só a primeira ocorrência (a lista já vem ordenada por qualidade).
   const seenFp = new Set();
@@ -843,6 +973,7 @@ async function resolveStreamMedia(s) {
     if (/stremio/i.test(headers['User-Agent'])) { headers['X-Stremio-Version'] = '4.4.168'; headers['X-Stremio-Platform'] = 'web'; }
     if (s.referer) headers.Referer = s.referer;
     if (s.origin) headers.Origin = s.origin;
+    if (!claimSubrequest('provider')) return { ok: false, soft: true };
     const r = await fetch(s.url, { method: 'GET', redirect: 'follow', headers, signal: c.signal });
     if (!r.ok) { await r.body?.cancel?.().catch(() => {}); return { ok: false }; }
     const ct = String(r.headers.get('content-type') || '').toLowerCase();
@@ -1886,6 +2017,13 @@ function parseQuery(req) {
 }
 
 export default async function handler(req, res) {
+  // Orçamento de subrequests por invocação, isolado por AsyncLocalStorage
+  // (o mesmo isolate atende invocações concorrentes).
+  if (subreqALS.getStore()) return handlerInner(req, res);
+  return subreqALS.run(createSubrequestBudget(), () => handlerInner(req, res));
+}
+
+async function handlerInner(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, apikey, x-client-info, x-brflix-enc, x-resolver-key');
@@ -2030,7 +2168,7 @@ export default async function handler(req, res) {
     };
     sortByQuality(uniqueDirect);
     
-    const validated = await validateStartability(uniqueDirect);
+    const validated = await validateStartability(uniqueDirect, { complete });
     validated.sort((a, b) => {
       const qScore = (q) => (q === '4K' ? 40 : q === '1080p' ? 30 : q === '720p' ? 20 : 10);
       const scoreA = (a.dub ? 100 : 0) + qScore(a.quality) - (a._penalty || 0);
@@ -2038,7 +2176,9 @@ export default async function handler(req, res) {
       return scoreB - scoreA;
     });
     for (const fonte of validated) {
-      if (fonte._probeReason) fonte.probe = fonte._probeReason;
+      // Nunca expor erro interno de sonda ao cliente.
+      if (fonte._probeReason && !String(fonte._probeReason).startsWith('sonda_erro')) fonte.probe = fonte._probeReason;
+      else if (fonte._probeReason) fonte.probe = 'nao_verificada';
       delete fonte._penalty;
       delete fonte._probeReason;
       delete fonte._fingerprint;
@@ -2064,6 +2204,7 @@ export default async function handler(req, res) {
         deadlines: { provider_ms: PROVIDER_DEADLINE_MS, global_ms: GLOBAL_DEADLINE_MS, override_ms: deadlineOverride || null, by_provider: Object.fromEntries(active.map((n) => [n, msFor(n)])) },
         early: { cap_ms: earlyCap, settle_ms: settleWindow, reason: earlyReason },
         relay_configured: !!RELAY_URL, proxy_base: proxyBase, resolvers_ativos: BRFLIX_RESOLVERS,
+        subrequests: subrequestDiag(),
         tmdb_key_source: tmdbKeyFromQuery ? 'query' : (process.env.TMDB_API_KEY ? 'env' : 'nenhuma'),
         redeflix: redeFlixDiag, novelasflix: novelasDiag, dioney: dioneyDiag,
         native: { watchplay: watchDiag, x2k: x2kDiag, nixplay: nixDiag, hypetv: hypeTvDiag, saimo: saimoDiag, vaiquecol: vaiquecolDiag, pobreflix: pobreflixDiag, cineveo: cineveoDiag, veyra: veyraDiag, redecanais: redecanaisDiag },
