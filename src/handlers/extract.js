@@ -455,8 +455,8 @@ async function probeFonte(fonte) {
         }
       }
     }
-  } catch {
-    result.penalty = 15; result.reason = 'sonda_sem_resposta';
+  } catch (e) {
+    result.penalty = 15; result.reason = `sonda_erro:${String(e?.message || e).slice(0, 80)}`;
   }
   if (probeCache.size > 400) probeCache.clear();
   probeCache.set(cacheKey, { exp: Date.now() + PROBE_TTL_MS, value: result });
