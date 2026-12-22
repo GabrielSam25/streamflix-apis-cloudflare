@@ -464,10 +464,12 @@ async function probeFonte(fonte) {
       }
     }
   } catch (e) {
-    result.penalty = 15; result.reason = `sonda_erro:${String(e?.message || e).slice(0, 80)}`;
+    result.penalty = 25; result.reason = `sonda_erro:${String(e?.message || e).slice(0, 80)}`;
   }
-  if (probeCache.size > 400) probeCache.clear();
-  probeCache.set(cacheKey, { exp: Date.now() + PROBE_TTL_MS, value: result });
+  if (!String(result.reason || '').startsWith('sonda_erro')) {
+    if (probeCache.size > 400) probeCache.clear();
+    probeCache.set(cacheKey, { exp: Date.now() + PROBE_TTL_MS, value: result });
+  }
   return result;
 }
 
@@ -476,7 +478,7 @@ async function validateStartability(list) {
   // Orçamento de subrequests do plano grátis é curto: fontes de addon já
   // foram sondadas no resolveStreamMedia sem custo extra; aqui só sondamos
   // as demais do topo da fila (penalizar a frente já faz a boa subir).
-  const queue = list.filter((f) => f._penalty == null).slice(0, 8);
+  const queue = list.filter((f) => f._penalty == null).slice(0, 4);
   const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
     while (queue.length) {
       const fonte = queue.shift();
@@ -489,7 +491,7 @@ async function validateStartability(list) {
     }
   });
   await Promise.all(workers);
-  const segQueue = list.filter((f) => f._segProbe && !f._penalty).slice(0, 4);
+  const segQueue = list.filter((f) => f._segProbe && !f._penalty).slice(0, 2);
   await Promise.all(segQueue.map(async (fonte) => {
     try {
       const sr = await probeFetch(fonte._segProbe, fonte, 131072);
@@ -1354,7 +1356,12 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
     }
 
     const candidates = mapped.slice(0, p.max || 10);
-    const checks = await Promise.all(candidates.map((s) => resolveStreamMedia(s)));
+    // Resolve/sonda só os 3 primeiros de cada addon: resolver todos
+    // estourava o orçamento de 50 subrequests e derrubava o resto.
+    // Os demais entram sem confirmação e a validação da fila decide.
+    const checks = await Promise.all(candidates.map((s, i) => (
+      i < 3 ? resolveStreamMedia(s) : Promise.resolve({ ok: false, soft: true })
+    )));
     const out = [];
     let dropped = 0;
     let resolvedCount = 0;
