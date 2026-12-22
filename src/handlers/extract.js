@@ -491,6 +491,14 @@ async function validateStartability(list) {
     }
   });
   await Promise.all(workers);
+  // Fonte que não deu pra verificar não pode furar a fila na frente de
+  // fonte verificada: penalidade padrão de não verificada.
+  for (const fonte of list) {
+    if (fonte._penalty == null) {
+      fonte._penalty = 25;
+      fonte._probeReason = 'nao_verificada';
+    }
+  }
   const segQueue = list.filter((f) => f._segProbe && !f._penalty).slice(0, 2);
   await Promise.all(segQueue.map(async (fonte) => {
     try {
