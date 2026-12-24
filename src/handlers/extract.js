@@ -278,6 +278,7 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
     ...(fonte._probeReason ? { _probeReason: fonte._probeReason } : {}),
     ...(fonte._fingerprint ? { _fingerprint: fonte._fingerprint } : {}),
     ...(fonte._segProbe ? { _segProbe: fonte._segProbe } : {}),
+    ...(fonte._durationSec ? { _durationSec: fonte._durationSec } : {}),
     ...(fonte.noProxy ? { noProxy: true } : {}),
     ...(fonte.subtitles ? { subtitles: fonte.subtitles } : {}),
   };
@@ -400,7 +401,7 @@ function mp4Boxes(b) {
 }
 
 function analyzeStartBytes(bytes, ct, headers, baseUrl) {
-  const result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null };
+  const result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null, durationSec: null, durationPartial: false };
   const head = new TextDecoder().decode(bytes.subarray(0, 512)).replace(/^\uFEFF/, '').trimStart();
   if (/^<(?:!doctype|html)/i.test(head) || String(ct || '').includes('text/html')) {
     result.penalty = 80; result.reason = 'html_no_lugar_do_video';
@@ -416,6 +417,13 @@ function analyzeStartBytes(bytes, ct, headers, baseUrl) {
     });
     const totalSize = (headers.get('content-range') || '').split('/')[1] || headers.get('content-length') || '';
     if (segNames.length) result.fingerprint = `hls:${totalSize}:${segNames.join('|')}`;
+    // Identidade por duração sem fetch extra: soma os EXTINF da playlist
+    // já baixada. Sem ENDLIST a soma é só piso (playlist truncada no cap).
+    const extinf = [...text.matchAll(/#EXTINF:([0-9.]+)/gi)].map((m) => Number(m[1]) || 0);
+    if (extinf.length >= 3) {
+      result.durationSec = Math.round(extinf.reduce((a, b) => a + b, 0));
+      result.durationPartial = !/#EXT-X-ENDLIST/i.test(text);
+    }
     if (codecs.some((c) => /hvc1|hev1/.test(c))) {
       result.penalty = 90; result.reason = 'hevc';
     } else if (!codecs.length && segs.length) {
@@ -431,6 +439,26 @@ function analyzeStartBytes(bytes, ct, headers, baseUrl) {
     const mdat = boxes.find((x) => x.type === 'mdat');
     const totalSize = Number((headers.get('content-range') || '').split('/')[1] || headers.get('content-length') || 0);
     if (totalSize && moov) result.fingerprint = `mp4:${totalSize}:${moov.size}`;
+    // Duração do MP4 pelo mvhd dentro do moov já baixado (sem fetch extra).
+    if (moov) {
+      const end = Math.min(bytes.length, moov.at + moov.size);
+      for (let o = moov.at + 8; o + 8 <= end;) {
+        const sz = (bytes[o] * 2 ** 24) + (bytes[o + 1] << 16) + (bytes[o + 2] << 8) + bytes[o + 3];
+        const tp = String.fromCharCode(bytes[o + 4], bytes[o + 5], bytes[o + 6], bytes[o + 7]);
+        if (sz < 8) break;
+        if (tp === 'mvhd' && o + 32 <= end) {
+          const ver = bytes[o + 8];
+          const u32 = (q) => (bytes[q] * 2 ** 24) + (bytes[q + 1] << 16) + (bytes[q + 2] << 8) + bytes[q + 3];
+          const timescale = ver === 1 ? u32(o + 28) : u32(o + 20);
+          const dur = ver === 1
+            ? Number((BigInt(u32(o + 32)) << 32n) + BigInt(u32(o + 36)))
+            : u32(o + 24);
+          if (timescale > 0 && dur > 0) result.durationSec = Math.round(dur / timescale);
+          break;
+        }
+        o += sz;
+      }
+    }
     if (moov && (!mdat || moov.at < mdat.at) && moov.size > 2 * 1024 * 1024) {
       result.penalty = 70 + Math.min(30, Math.round(moov.size / (1024 * 1024)));
       result.reason = `moov_${Math.round(moov.size / (1024 * 1024))}mb`;
@@ -450,7 +478,7 @@ async function probeFonte(fonte, probeAllowance = null, timeoutMs = START_PROBE_
   const cacheKey = fonte.originalUrl || fonte.url;
   const hit = cachedProbe(fonte);
   if (hit) return hit;
-  let result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null };
+  let result = { penalty: 0, reason: null, kind: null, fingerprint: null, segProbe: null, durationSec: null, durationPartial: false };
   try {
     const r = await probeFetch(cacheKey, fonte, 65536, probeAllowance, timeoutMs);
     if (r.status >= 400) {
@@ -492,6 +520,7 @@ async function validateStartability(list, { complete = false } = {}) {
     if (probe.kind && fonte.kind !== probe.kind) fonte.kind = probe.kind;
     fonte._fingerprint = probe.fingerprint;
     if (probe.segProbe) fonte._segProbe = probe.segProbe;
+    if (probe.durationSec) { fonte._durationSec = probe.durationSec; fonte._durationPartial = !!probe.durationPartial; }
   };
 
   // Cache é grátis: aplica em todas as não verificadas sem gastar crédito
@@ -566,10 +595,26 @@ async function validateStartability(list, { complete = false } = {}) {
     }
   }
 
+  // Identidade por duração (filme): fonte medida fora de ±10% do runtime
+  // TMDB é outro filme/trailer/corte — sai da resposta e não conta como
+  // fonte válida pra entrada no catálogo. Playlist parcial só reprova se
+  // o piso já passou de 110%. Sem medição, não reprova (não inventa).
+  const runtimeMin = subreqALS.getStore()?.runtimeMin || 0;
+  let identityChecked = list;
+  if (runtimeMin > 0) {
+    identityChecked = list.filter((fonte) => {
+      if (!fonte._durationSec) return true;
+      const ratio = fonte._durationSec / (runtimeMin * 60);
+      const divergente = fonte._durationPartial ? ratio > 1.1 : (ratio < 0.9 || ratio > 1.1);
+      if (divergente) fonte._identityFail = true;
+      return !divergente;
+    });
+  }
+
   // Playlist/arquivo idêntico de outro provedor não ganha nova chance no player:
   // mantém só a primeira ocorrência (a lista já vem ordenada por qualidade).
   const seenFp = new Set();
-  return list.filter((fonte) => {
+  return identityChecked.filter((fonte) => {
     if (!fonte._fingerprint) return true;
     if (seenFp.has(fonte._fingerprint)) return false;
     seenFp.add(fonte._fingerprint);
@@ -831,6 +876,40 @@ const STOP = new Set(['de','da','do','das','dos','a','o','as','os','e','em','um'
 const cleanTitle = (s) => String(s || '').replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ').replace(/\b(1080p|720p|480p|4k|fhd|hd|uhd|dublado|legendado|dub|leg|dual\s*audio|nacional|bluray|web-dl|webrip|hdtv|cam|ts)\b/gi, ' ').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
 const words = (c) => c.split(' ').filter((w) => w.length > 1 && !STOP.has(w));
 const yearOf = (s) => { const m = String(s || '').match(/\b(19\d\d|20\d\d)\b/); return m ? Number(m[1]) : null; };
+// Match fuzzy ESTRITO (2026-12-24): título normalizado + ano iguais,
+// incluindo número de sequência. Antes, substring/token parcial casava
+// "Duna: Parte Três"->"As Três", "Artificial"->"A Garota Artificial" e
+// "Angry Birds 3"->"Angry Birds" (o dígito era descartado pelo filtro de
+// palavras curtas). Agora: todos os tokens do pedido presentes, números
+// de sequência idênticos, ano igual quando conhecido, e token extra do
+// candidato só em título longo (>=3 tokens, até 2 extras: subtítulo).
+const NUM_WORDS = { dois: '2', duas: '2', tres: '3', quatro: '4', cinco: '5', seis: '6', sete: '7', oito: '8', nove: '9', dez: '10', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10', ii: '2', iii: '3', iv: '4', vi: '6', vii: '7', viii: '8', ix: '9', xi: '11', xii: '12' };
+const TITLE_DROP = new Set([...STOP, 'parte', 'part', 'filme', 'movie', 'capitulo', 'chapter']);
+function titleTokens(raw) {
+  return cleanTitle(raw).split(' ')
+    .map((w) => NUM_WORDS[w] || w)
+    .filter((w) => w && !TITLE_DROP.has(w) && (w.length > 1 || /^\d+$/.test(w)));
+}
+function strictTitleScore(candidateRaw, candidateYear, media) {
+  const candYear = candidateYear || yearOf(candidateRaw);
+  if (media.year && candYear && Number(media.year) !== Number(candYear)) return 0;
+  const cand = titleTokens(candidateRaw);
+  if (!cand.length) return 0;
+  const candNums = cand.filter((w) => /^\d+$/.test(w)).sort().join(',');
+  let best = 0;
+  for (const target of [media.title, media.originalTitle].filter(Boolean)) {
+    const tt = titleTokens(target);
+    if (!tt.length) continue;
+    if (tt.filter((w) => /^\d+$/.test(w)).sort().join(',') !== candNums) continue;
+    if (!tt.every((w) => cand.includes(w))) continue;
+    const extras = cand.filter((w) => !tt.includes(w));
+    let score = 0;
+    if (!extras.length) score = 100;
+    else if (tt.length >= 3 && extras.length <= 2) score = 90 - extras.length * 5;
+    if (score > best) best = score;
+  }
+  return best;
+}
 function pickMatch(list, idKey, media) {
   const sT = media.tmdb ? String(media.tmdb) : '';
   const sI = media.imdb || '';
@@ -842,31 +921,13 @@ function pickMatch(list, idKey, media) {
     return false;
   });
   if (byId) return byId;
-  const t = cleanTitle(media.title || '');
-  const o = cleanTitle(media.originalTitle || '');
-  if (!t && !o) return null;
   let best = null, bestScore = 0;
   for (const item of list) {
     const raw = String(item?.name || item?.title || '');
-    const clean = cleanTitle(raw);
-    const iy = yearOf(raw);
-    for (const target of [t, o]) {
-      if (!target) continue;
-      let score = 0;
-      if (clean === target) score = 90;
-      else {
-        const tw = words(target), iw = words(clean);
-        if (tw.length && iw.length && tw.every((w) => iw.includes(w)) && iw.length - tw.length <= 2) score = 75 - (iw.length - tw.length) * 10;
-      }
-      if (score && media.year && iy) {
-        const d = Math.abs(Number(media.year) - iy);
-        if (d > 1) continue;
-        score += d === 0 ? 15 : 5;
-      }
-      if (score > bestScore) { best = item; bestScore = score; }
-    }
+    const score = strictTitleScore(raw, item?.year ? Number(item.year) : null, media);
+    if (score > bestScore) { best = item; bestScore = score; }
   }
-  return bestScore >= 40 ? best : null;
+  return bestScore >= 80 ? best : null;
 }
 async function getXtreamUrl(cfg, media, season, episode, diag) {
   if (!cfg.user || !cfg.pass) { diag.reason = 'credenciais_ausentes'; return null; }
@@ -1008,7 +1069,7 @@ async function resolveStreamMedia(s) {
     let shouldResolveUrl = false;
     try { shouldResolveUrl = FENIX_RESOLVE_HOST_RE.test(new URL(s.url).hostname); } catch {}
     const probe = analyzeStartBytes(allBytes, ct, r.headers, finalUrl);
-    return { ok: true, url: shouldResolveUrl ? finalUrl : s.url, kind: probe.kind || (isHls ? 'hls' : 'video'), resolved: shouldResolveUrl && finalUrl !== s.url, _penalty: probe.penalty, ...(probe.reason ? { _probeReason: probe.reason } : {}), ...(probe.fingerprint ? { _fingerprint: probe.fingerprint } : {}), ...(probe.segProbe ? { _segProbe: probe.segProbe } : {}) };
+    return { ok: true, url: shouldResolveUrl ? finalUrl : s.url, kind: probe.kind || (isHls ? 'hls' : 'video'), resolved: shouldResolveUrl && finalUrl !== s.url, _penalty: probe.penalty, ...(probe.reason ? { _probeReason: probe.reason } : {}), ...(probe.fingerprint ? { _fingerprint: probe.fingerprint } : {}), ...(probe.segProbe ? { _segProbe: probe.segProbe } : {}), ...(probe.durationSec ? { _durationSec: probe.durationSec, _durationPartial: !!probe.durationPartial } : {}) };
   } catch {
     return { ok: false, soft: true };
   } finally { clearTimeout(t); }
@@ -1109,7 +1170,7 @@ async function runStremio(p, imdb, tmdb, type, season, episode, diag, { isAnime 
       const r = checks[i];
       if (r?.ok) {
         if (r.resolved) resolvedCount++;
-        out.push({ ...s, url: r.url || s.url, ...(r.kind ? { kind: r.kind } : {}), ...(r._penalty != null ? { _penalty: r._penalty } : {}), ...(r._probeReason ? { _probeReason: r._probeReason } : {}), ...(r._fingerprint ? { _fingerprint: r._fingerprint } : {}), ...(r._segProbe ? { _segProbe: r._segProbe } : {}) });
+        out.push({ ...s, url: r.url || s.url, ...(r.kind ? { kind: r.kind } : {}), ...(r._penalty != null ? { _penalty: r._penalty } : {}), ...(r._probeReason ? { _probeReason: r._probeReason } : {}), ...(r._fingerprint ? { _fingerprint: r._fingerprint } : {}), ...(r._segProbe ? { _segProbe: r._segProbe } : {}), ...(r._durationSec ? { _durationSec: r._durationSec, _durationPartial: !!r._durationPartial } : {}) });
         return;
       }
       if (r?.soft) { unverified++; out.push(s); return; }
@@ -1223,31 +1284,7 @@ function saimoTitleMatches(titulo, n, a) {
   return norm === n || norm.includes(n) || n.includes(norm) || agg === a || agg.includes(a) || a.includes(agg);
 }
 function saimoScoreTitle(candidateTitle, candidateYear, media) {
-  const cleanCandidate = decodeHtml(candidateTitle);
-  const cNorm = saimoNorm(cleanCandidate);
-  const cAgg = saimoNormAggressive(cleanCandidate);
-  const cTokens = saimoNormKeepSpaces(cleanCandidate).split(' ').filter((t) => t.length >= 3);
-  if (!cNorm) return 0;
-  const targets = [media.title, media.originalTitle].filter(Boolean);
-  let best = 0;
-  for (const target of targets) {
-    const cleanTarget = decodeHtml(target);
-    const tNorm = saimoNorm(cleanTarget);
-    const tAgg = saimoNormAggressive(cleanTarget);
-    const tTokens = saimoNormKeepSpaces(cleanTarget).split(' ').filter((t) => t.length >= 3);
-    let score = 0;
-    if (tNorm && cNorm === tNorm) score = 100;
-    else if (tAgg && cAgg === tAgg) score = 90;
-    else if (tNorm.length >= 4 && cNorm.length >= 4 && (cNorm.includes(tNorm) || tNorm.includes(cNorm))) score = 70;
-    else if (tAgg.length >= 4 && cAgg.length >= 4 && (cAgg.includes(tAgg) || tAgg.includes(cAgg))) score = 65;
-    else if (tTokens.length && cTokens.length && tTokens.every((t) => cTokens.includes(t))) { score = Math.max(45, 62 - Math.max(0, cTokens.length - tTokens.length) * 5); }
-    if (score > 0 && media.year && candidateYear) {
-      const diff = Math.abs(Number(media.year) - Number(candidateYear));
-      if (diff === 0) score += 20; else if (diff === 1) score += 10; else score -= 45;
-    }
-    if (score > best) best = score;
-  }
-  return best;
+  return strictTitleScore(decodeHtml(candidateTitle), candidateYear, media);
 }
 function saimoSourcesFromVersions(fontes, providerLabel = 'Saimo') {
   const out = [];
@@ -1308,7 +1345,7 @@ function saimoExtractSeriesEpisodeFromText(text, hitTitle, hitYear, media, seaso
       const blkTmdb = hdr[2] ? Number(hdr[2]) : null;
       const blkNorm = saimoNorm(decodeHtml(blkTitle));
       const byTmdb = media.tmdb && blkTmdb && Number(blkTmdb) === Number(media.tmdb);
-      const byExactTitle = hitNorm && blkNorm === hitNorm && (!hitYear || !blkYear || Math.abs(Number(hitYear) - blkYear) <= 1);
+      const byExactTitle = hitNorm && blkNorm === hitNorm && (!hitYear || !blkYear || Number(hitYear) === blkYear);
       const byScore = !byExactTitle && (media.title || media.originalTitle) && saimoScoreTitle(blkTitle, blkYear, media) >= 75;
       inBlock = Boolean(byTmdb || byExactTitle || byScore);
       if (inBlock) matchedTitle = blkTitle;
@@ -1366,7 +1403,7 @@ async function fetchSaimoSources(media, season, episode, diag) {
               const sPedaco = cols[2].trim();
               if (!sPedaco) continue;
               const exact = hitNorm && saimoNorm(decodeHtml(sTitle)) === hitNorm;
-              if (exact && (!hit.ano || !sYear || Math.abs(hit.ano - sYear) <= 1)) { chosen = { title: sTitle, year: sYear, pedaco: sPedaco }; break; }
+              if (exact && (!hit.ano || !sYear || hit.ano === sYear)) { chosen = { title: sTitle, year: sYear, pedaco: sPedaco }; break; }
               if (!chosen && saimoScoreTitle(sTitle, sYear, media) >= 70) { chosen = { title: sTitle, year: sYear, pedaco: sPedaco }; }
             }
             if (!chosen) continue;
@@ -1783,23 +1820,12 @@ function pickCineveoMatches(items, media) {
   if (!Array.isArray(items) || !items.length) return [];
   const sTmdb = media.tmdb ? String(media.tmdb) : '';
   if (sTmdb) { const byTmdb = items.filter((it) => it?.tmdb_id != null && String(it.tmdb_id) === sTmdb); if (byTmdb.length) return byTmdb.slice(0, 2); }
-  const targets = [media.title, media.originalTitle].filter(Boolean).map((t) => cleanTitle(t)).filter(Boolean);
-  if (!targets.length) return [];
   const scored = [];
   for (const item of items) {
     const raw = String(item?.name || item?.title || '');
-    const clean = cleanTitle(raw);
     const iy = item?.year ? Number(item.year) : yearOf(raw);
-    if (!clean) continue;
-    let bestScore = 0;
-    for (const target of targets) {
-      let score = 0;
-      if (clean === target) score = 90;
-      else { const tw = words(target); const iw = words(clean); if (tw.length && iw.length && tw.every((w) => iw.includes(w)) && iw.length - tw.length <= 2) { score = 75 - (iw.length - tw.length) * 10; } }
-      if (score > 0 && media.year && iy) { const d = Math.abs(Number(media.year) - iy); if (d > 1) continue; score += d === 0 ? 15 : 5; }
-      if (score > bestScore) bestScore = score;
-    }
-    if (bestScore >= 50) scored.push({ item, score: bestScore });
+    const score = strictTitleScore(raw, iy, media);
+    if (score >= 80) scored.push({ item, score });
   }
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, 2).map((s) => s.item);
@@ -2006,7 +2032,7 @@ async function resolveMediaFromTmdb({ tmdbKey, media, kind, imdbRef }) {
       const urlTMDB = `https://api.themoviedb.org/3/${kind}/${media.tmdb}?language=pt-BR&append_to_response=external_ids${keyQ}`;
       const d = await rjson(urlTMDB, { headers }, 4000);
       if (d.status === 200 && d.data) {
-        meta = { title: d.data.title || d.data.name || null, originalTitle: d.data.original_title || d.data.original_name || null, year: yearOf(d.data.release_date || d.data.first_air_date), imdb: d.data.external_ids?.imdb_id || d.data.imdb_id || '', exp: Date.now() + 10 * 60 * 1000 };
+        meta = { title: d.data.title || d.data.name || null, originalTitle: d.data.original_title || d.data.original_name || null, year: yearOf(d.data.release_date || d.data.first_air_date), releaseDate: d.data.release_date || d.data.first_air_date || null, runtime: d.data.runtime || (Array.isArray(d.data.episode_run_time) ? d.data.episode_run_time[0] : null) || null, imdb: d.data.external_ids?.imdb_id || d.data.imdb_id || '', exp: Date.now() + 10 * 60 * 1000 };
         tmdbCache.set(cacheKey, meta);
       }
     }
@@ -2014,6 +2040,8 @@ async function resolveMediaFromTmdb({ tmdbKey, media, kind, imdbRef }) {
       media.title = meta.title || media.title;
       media.originalTitle = meta.originalTitle || media.originalTitle;
       media.year = meta.year || media.year;
+      media.releaseDate = meta.releaseDate || media.releaseDate || null;
+      media.runtime = meta.runtime || media.runtime || null;
       if (!media.imdb && meta.imdb) media.imdb = String(meta.imdb).toLowerCase();
     }
   }
@@ -2055,13 +2083,16 @@ async function handlerInner(req, res) {
   if (!tmdbIn && !imdbIn && !(isAnimeRequest && kitsu)) return res.status(400).json({ error: 'Informe tmdb ou imdb; para anime, também é possível informar kitsu' });
   try {
     const wanted = parseWantedProviders(query);
-    const media = { type, tmdb: tmdbIn, imdb: imdbIn, title: query.title ? String(query.title).trim() : null, originalTitle: query.original_title ? String(query.original_title).trim() : null, year: query.year ? yearOf(query.year) : null };
+    const media = { type, tmdb: tmdbIn, imdb: imdbIn, title: query.title ? String(query.title).trim() : null, originalTitle: query.original_title ? String(query.original_title).trim() : null, year: query.year ? yearOf(query.year) : null, runtime: Number(query.runtime_min) > 0 ? Number(query.runtime_min) : null };
     const kind = type === 'movie' ? 'movie' : 'tv';
     const tmdbSkipped = !!(media.tmdb && media.title && media.year && media.imdb);
     const tmdbStarted = Date.now();
     if (!tmdbSkipped) await resolveMediaFromTmdb({ tmdbKey, media, kind });
     const tmdbMs = Date.now() - tmdbStarted;
     const tmdb = media.tmdb;
+    // Duração-identidade só pra filme (episódio varia demais).
+    const ctxBudget = subreqALS.getStore();
+    if (ctxBudget) ctxBudget.runtimeMin = type === 'movie' ? (media.runtime || 0) : 0;
     const imdb = media.imdb || '';
     media.imdb = imdb || null;
     const proxyBase = getEffectiveProxyBase(req);
@@ -2193,6 +2224,10 @@ async function handlerInner(req, res) {
       // Nunca expor erro interno de sonda ao cliente.
       if (fonte._probeReason && !String(fonte._probeReason).startsWith('sonda_erro')) fonte.probe = fonte._probeReason;
       else if (fonte._probeReason) fonte.probe = 'nao_verificada';
+      if (fonte._durationSec) fonte.duration_min = Math.round(fonte._durationSec / 60);
+      delete fonte._durationSec;
+      delete fonte._durationPartial;
+      delete fonte._identityFail;
       delete fonte._penalty;
       delete fonte._probeReason;
       delete fonte._fingerprint;
@@ -2212,7 +2247,7 @@ async function handlerInner(req, res) {
       count: allServers.length, partial: wanted.size < ALL_PROVIDERS.length, providers: active,
       elapsed_ms: Date.now() - t0, complete, early: !complete, early_reason: earlyReason,
       first_source_ms: firstSourceAt, pending: [...pending], order: orderMode,
-      media: { title: media.title, original_title: media.originalTitle, type: responseType, tmdb: tmdb || null, imdb: imdb || null, release_year: media.year, season: type === 'tv' ? season : undefined, episode: type === 'tv' ? episode : undefined },
+      media: { title: media.title, original_title: media.originalTitle, type: responseType, tmdb: tmdb || null, imdb: imdb || null, release_year: media.year, release_date: media.releaseDate || null, runtime_min: media.runtime || null, season: type === 'tv' ? season : undefined, episode: type === 'tv' ? episode : undefined },
       diagnostics: {
         elapsed_ms: Date.now() - t0, tmdb_ms: tmdbMs, tmdb_skipped: tmdbSkipped, timings,
         deadlines: { provider_ms: PROVIDER_DEADLINE_MS, global_ms: GLOBAL_DEADLINE_MS, override_ms: deadlineOverride || null, by_provider: Object.fromEntries(active.map((n) => [n, msFor(n)])) },
