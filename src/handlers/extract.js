@@ -422,7 +422,8 @@ function analyzeStartBytes(bytes, ct, headers, baseUrl) {
     const extinf = [...text.matchAll(/#EXTINF:([0-9.]+)/gi)].map((m) => Number(m[1]) || 0);
     if (extinf.length >= 3) {
       result.durationSec = Math.round(extinf.reduce((a, b) => a + b, 0));
-      result.durationPartial = !/#EXT-X-ENDLIST/i.test(text);
+      // Playlist menor que o cap da sonda veio inteira, mesmo sem ENDLIST.
+      result.durationPartial = !/#EXT-X-ENDLIST/i.test(text) && bytes.length >= 60000;
     }
     if (codecs.some((c) => /hvc1|hev1/.test(c))) {
       result.penalty = 90; result.reason = 'hevc';
