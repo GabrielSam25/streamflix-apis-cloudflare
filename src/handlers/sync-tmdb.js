@@ -53,7 +53,8 @@ export default async function handler(req, res) {
     const ageDays = release ? Math.max(0, (Date.now() - Date.parse(release)) / 86400000) : 999;
     const popularity = Number(item.popularity || 0);
     // Prioridade: estreia recente e popular fura a fila.
-    const priority = Math.round(
+    const futuro = release && release > hoje;
+    const priority = futuro ? 5 : Math.round(
       (ageDays <= 7 ? 60 : ageDays <= 14 ? 45 : ageDays <= 45 ? 30 : 10) +
       Math.min(40, Math.log10(popularity + 1) * 18) + bonus
     );
@@ -128,7 +129,7 @@ export default async function handler(req, res) {
       ${faltantes.map((f) => f.media_type)}::text[],
       ${faltantes.map((f) => f.title)}::text[],
       ${faltantes.map((f) => f.year)}::int[],
-      ${faltantes.map(() => '2000-01-01')}::timestamp[],
+      ${faltantes.map((f) => (f.release_date && f.release_date > hoje ? f.release_date : '2000-01-01'))}::timestamp[],
       ${faltantes.map(() => 0)}::int[],
       ${faltantes.map((f) => f.priority)}::int[],
       ${faltantes.map((f) => f.popularity)}::real[],
