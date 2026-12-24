@@ -1889,7 +1889,7 @@ async function getCineveoSources(media, season, episode, diag = {}) {
 }
 
 // ============ VEYRA ============
-const VEYRA_BASE = (process.env.VEYRA_BASE || 'https://veyra.shardweb.app').replace(/\/+$/, '');
+const VEYRA_BASE = (process.env.VEYRA_BASE || 'https://veyra.shardweb.app/usr_u57adecf071105ec5-1-KVqJITHozkeXV1Y6De3IdnFu').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
 const VEYRA_TOKEN = (process.env.VEYRA_TOKEN || '').trim();
 async function resolveVeyraRedirect(signedUrl, diagEntry) {
   const step2Headers = { 'User-Agent': STREMIO_UA, 'Referer': 'https://app.stremio.com/', 'Origin': 'https://app.stremio.com' };
@@ -1910,7 +1910,7 @@ async function resolveVeyraRedirect(signedUrl, diagEntry) {
 }
 async function getVeyraSources(tmdb, imdb, type, season, episode, tokenOverride, diag = {}) {
   const token = String(tokenOverride || VEYRA_TOKEN || '').trim();
-  const hasTokenInBase = /\/auto~[^/]+/i.test(VEYRA_BASE);
+  const hasTokenInBase = /\/(?:auto~[^/]+|usr_[^/]+)/i.test(VEYRA_BASE);
   if (!hasTokenInBase && !token) { diag.status = 'token_ausente'; return []; }
   const baseWithToken = hasTokenInBase ? VEYRA_BASE : `${VEYRA_BASE}/auto~${enc(token)}`;
   const isTv = type === 'tv' || type === 'series';
