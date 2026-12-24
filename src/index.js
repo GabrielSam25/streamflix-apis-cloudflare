@@ -107,14 +107,14 @@ export default {
   },
 
   // Cron (ver wrangler.toml [[triggers]]). O event.cron traz a expressão
-  // que disparou: "0 3 * * *" -> sync-tmdb; "*/15 * * * *" -> process-pending.
+  // que disparou: "0 */6 * * *" -> sync-tmdb; "*/10 * * * *" -> process-pending.
   // Os endpoints HTTP com ?secret= continuam funcionando, então o cron
   // externo antigo não quebra — o trigger é adicional.
   async scheduled(event, env, ctx) {
     const cron = event.cron || '';
     const jobs = [];
-    if (cron === '0 3 * * *') jobs.push('/api/sync-tmdb');
-    else if (cron === '*/15 * * * *') jobs.push('/api/process-pending');
+    if (cron === '0 */6 * * *') jobs.push('/api/sync-tmdb');
+    else if (cron === '*/10 * * * *') jobs.push('/api/process-pending');
     else jobs.push('/api/sync-tmdb', '/api/process-pending');
 
     const run = (async () => {
