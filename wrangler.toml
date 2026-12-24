@@ -31,10 +31,11 @@ FONTES_API_BASE = "https://streamflix-apis-cloudflare.samtestesoparaisso.workers
 # Definitivo seria o plano pago (US$ 5/mes, limite 1000); ai pode voltar a 4.
 PENDING_BATCH_SIZE = "1"
 
-# Cron: sync-tmdb 03:00 todo dia; process-pending a cada 15 minutos.
+# Cron: sync-tmdb a cada 6 horas (descoberta de estreia não espera o dia
+# seguinte); process-pending a cada 10 minutos.
 # Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
 [triggers]
-crons = ["0 3 * * *", "*/15 * * * *"]
+crons = ["0 */6 * * *", "*/10 * * * *"]
 
 # Service binding para o próprio Worker: o process-pending chama o extract
 # por aqui (env.SELF.fetch) em vez de fetch() na URL pública — cada chamada
