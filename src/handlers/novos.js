@@ -2,7 +2,8 @@
 //
 // Espelha a consulta do admin-recent (catalog_items ordenados por
 // first_seen_at DESC), mas SEM autenticação e SEM os dados do admin
-// (sem pendentes, sem nomes de fontes). Usado pela aba "Novos" do site.
+// (sem pendentes, sem nomes de fontes). Usado pela seção "Novos no Catálogo" da home. Sem filtro de origem:
+// manual, sync ou importação, vale a data real de entrada (first_seen_at).
 // Cache curto no edge (60s): o catálogo muda a cada ~15 min via cron.
 
 import { neon } from '@neondatabase/serverless';
@@ -37,7 +38,7 @@ export default async function handler(req, res) {
         i.poster_url, i.backdrop_url, i.plot, i.genre, i.rating,
         i.first_seen_at
       FROM catalog_items i
-      WHERE i.metadata ? 'tmdb_synced_at'
+      WHERE i.status = 'active' AND i.tmdb_id IS NOT NULL AND i.poster_url IS NOT NULL
         AND (${type}::text IS NULL OR i.media_type = ${type}::text)
       ORDER BY i.first_seen_at DESC
       LIMIT ${limit} OFFSET ${offset}
@@ -46,7 +47,7 @@ export default async function handler(req, res) {
     const [{ total }] = await sql`
       SELECT COUNT(*)::int AS total
       FROM catalog_items i
-      WHERE i.metadata ? 'tmdb_synced_at'
+      WHERE i.status = 'active' AND i.tmdb_id IS NOT NULL AND i.poster_url IS NOT NULL
         AND (${type}::text IS NULL OR i.media_type = ${type}::text)
     `;
 
