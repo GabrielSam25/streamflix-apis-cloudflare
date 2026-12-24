@@ -960,8 +960,9 @@ const STREMIO_PROVIDERS = [
   { name: 'Mico-Leão Dublado', base: 'https://27a5b2bfe3c0-stremio-brazilian-addon.baby-beamup.club', timeout: 10000, anyId: false, max: 8 },
   { name: 'CNCVerse Bridge', base: 'https://cncverse.dpdns.org', timeout: 15000, anyId: true, max: 12 },
   { name: 'TokyAddon', base: 'https://tokyaddon.vercel.app', timeout: 10000, anyId: false, max: 4 },
-  { name: 'King Cine', base: 'https://109-111-47-75.sslip.io', timeout: 13000, anyId: true, max: 8 },
-  { name: 'Kydra Web', base: 'https://kydra-web-addon-ljv0.onrender.com', timeout: 12000, anyId: true, max: 6 },
+  { name: 'King Cine', base: 'https://109-111-47-75.sslip.io', timeout: 13000, anyId: false, max: 8 },
+  { name: 'Kydra Web', base: 'https://kydra-addon.vercel.app', timeout: 12000, anyId: false, max: 6 },
+  { name: 'Nika', base: 'https://b4b91c1c2864-nika.baby-beamup.club', timeout: 12000, anyId: true, max: 6 },
 ];
 const SHIELD_HTML_RE = /abra\s+no\s+(stremio|nuveio)|open\s+in\s+stremio|stremio\s+only|use\s+stremio|shield/i;
 const PROBE_TIMEOUT_MS = 3500;
