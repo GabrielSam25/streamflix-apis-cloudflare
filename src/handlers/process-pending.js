@@ -321,7 +321,7 @@ export default async function handler(req, res) {
   }
 
   // Varredura: item já no catálogo sem release_date no metadata ganha a
-  // data real do TMDB (8 por rodada, só ano corrente pra frente, onde
+  // data real do TMDB (20 por rodada, só ano corrente pra frente, onde
   // estreia futura é possível). O /api/novos esconde quem ainda não
   // estreou; nada é apagado do catálogo.
   let varredura = 0;
@@ -332,17 +332,22 @@ export default async function handler(req, res) {
         AND year >= EXTRACT(YEAR FROM CURRENT_DATE)::int
         AND (metadata->>'release_date') IS NULL
       ORDER BY first_seen_at DESC
-      LIMIT 8
+      LIMIT 20
     `;
+    const marcados = [];
     for (const item of semData) {
       const det = await buscarDetalhesTmdb(item.tmdb_id, item.media_type);
-      if (!det?.release_date) continue;
+      if (det?.release_date) marcados.push({ id: item.id, release_date: det.release_date, runtime_min: det.runtime || null });
+    }
+    if (marcados.length) {
       await sql`
-        UPDATE catalog_items
-        SET metadata = metadata || ${JSON.stringify({ release_date: det.release_date, runtime_min: det.runtime || null })}::jsonb
-        WHERE id = ${item.id}
+        UPDATE catalog_items i
+        SET metadata = i.metadata || jsonb_build_object('release_date', m.release_date, 'runtime_min', m.runtime_min)
+        FROM unnest(${marcados.map((m) => m.id)}::bigint[], ${marcados.map((m) => m.release_date)}::text[], ${marcados.map((m) => m.runtime_min)}::int[])
+          AS m(id, release_date, runtime_min)
+        WHERE i.id = m.id
       `;
-      varredura++;
+      varredura = marcados.length;
     }
   } catch (e) { console.error('varredura release_date:', e); }
 
