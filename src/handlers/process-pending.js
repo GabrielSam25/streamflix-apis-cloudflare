@@ -34,13 +34,14 @@ function hostOf(url) {
  * Chama a API multi-provedores (/extract) e devolve um array de fontes válidas.
  * A API retorna `servers` e `streams` (iguais) — escolhemos `servers`.
  */
-export async function buscarFontes({ tmdbId, mediaType, title, year }, fetcher) {
+export async function buscarFontes({ tmdbId, mediaType, title, year, runtime }, fetcher) {
   const type = mediaType === 'movie' ? 'movie' : 'tv';
   const params = new URLSearchParams();
   params.set('type', type);
   if (tmdbId) params.set('tmdb', String(tmdbId));
   if (title) params.set('title', title);
   if (year) params.set('year', String(year));
+  if (runtime) params.set('runtime_min', String(runtime));
   // Limita o tempo de resposta da API para caber no orçamento da Vercel.
   // early_ms baixo + deadline curto: prioriza o que já está pronto.
   params.set('early_ms', '6000');
@@ -106,6 +107,7 @@ async function buscarDetalhesTmdb(tmdbId, mediaType) {
         ? d.credits.cast.slice(0, 8).map((c) => c.name).join(', ')
         : null,
       runtime: d.runtime || null,
+      release_date: d.release_date || d.first_air_date || null,
     };
   } catch {
     return null;
@@ -118,8 +120,26 @@ async function buscarDetalhesTmdb(tmdbId, mediaType) {
  * Exportada para o admin-pending ("Processar agora" de um item).
  * Devolve o mesmo objeto de resultado que o cron coloca em `resultados`.
  */
+function hojeSP() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+}
+
 export async function processOnePending({ sql, pendente, fetcher }) {
   try {
+    // Metadados primeiro: estreia futura fica segurada na fila até a data
+    // (fonte antes da estreia é match errado ou cam rotulado), e o
+    // runtime vai pro extract conferir a duração da fonte (±10%).
+    const detalhes = await buscarDetalhesTmdb(pendente.tmdb_id, pendente.media_type);
+    const releaseDate = detalhes?.release_date
+      || (pendente.release_date ? String(pendente.release_date).slice(0, 10) : null);
+    if (releaseDate && releaseDate > hojeSP()) {
+      await sql`
+        UPDATE tmdb_pending
+        SET last_try_at = ${releaseDate}::timestamp, release_date = ${releaseDate}::date
+        WHERE tmdb_id = ${pendente.tmdb_id} AND media_type = ${pendente.media_type}
+      `;
+      return { tmdb_id: pendente.tmdb_id, status: 'aguardando_estreia', release_date: releaseDate };
+    }
     // 2. Chama a API de fontes
     const busca = await buscarFontes(
       {
@@ -127,6 +147,7 @@ export async function processOnePending({ sql, pendente, fetcher }) {
         mediaType: pendente.media_type,
         title: pendente.title,
         year: pendente.year,
+        runtime: pendente.media_type === 'movie' ? detalhes?.runtime : null,
       },
       fetcher
     );
@@ -154,8 +175,7 @@ export async function processOnePending({ sql, pendente, fetcher }) {
       };
     }
 
-    // 2.3 Tem fonte! Busca metadados no TMDB para enriquecer
-    const detalhes = await buscarDetalhesTmdb(pendente.tmdb_id, pendente.media_type);
+    // 2.3 Tem fonte válida (match estrito + duração conferida no extract)
     const title = detalhes?.title || pendente.title || `TMDB ${pendente.tmdb_id}`;
     const normalizedTitle = normalize(title);
     const provider = 'hypetv'; // provider padrão do seu schema; ajuste se quiser outro
@@ -183,6 +203,8 @@ export async function processOnePending({ sql, pendente, fetcher }) {
         ${JSON.stringify({
           tmdb_synced_at: new Date().toISOString(),
           fontes_api: 'extract',
+          release_date: releaseDate,
+          runtime_min: detalhes?.runtime || null,
         })}::jsonb
       )
       ON CONFLICT (provider, media_type, provider_key) DO UPDATE SET
@@ -288,10 +310,6 @@ export default async function handler(req, res) {
     LIMIT ${BATCH_SIZE}
   `;
 
-  if (!pendentes.length) {
-    return res.status(200).json({ ok: true, processados: 0, resultados: [] });
-  }
-
   for (const pendente of pendentes) {
     // Respeita o tempo restante da função (30s). Se já passou de 25s, para aqui
     // e deixa o resto para a próxima execução do cron.
@@ -302,8 +320,35 @@ export default async function handler(req, res) {
     resultados.push(await processOnePending({ sql, pendente, fetcher: req.selfFetch }));
   }
 
+  // Varredura: item já no catálogo sem release_date no metadata ganha a
+  // data real do TMDB (8 por rodada, só ano corrente pra frente, onde
+  // estreia futura é possível). O /api/novos esconde quem ainda não
+  // estreou; nada é apagado do catálogo.
+  let varredura = 0;
+  try {
+    const semData = await sql`
+      SELECT id, tmdb_id, media_type FROM catalog_items
+      WHERE status = 'active' AND tmdb_id IS NOT NULL
+        AND year >= EXTRACT(YEAR FROM CURRENT_DATE)::int
+        AND (metadata->>'release_date') IS NULL
+      ORDER BY first_seen_at DESC
+      LIMIT 8
+    `;
+    for (const item of semData) {
+      const det = await buscarDetalhesTmdb(item.tmdb_id, item.media_type);
+      if (!det?.release_date) continue;
+      await sql`
+        UPDATE catalog_items
+        SET metadata = metadata || ${JSON.stringify({ release_date: det.release_date, runtime_min: det.runtime || null })}::jsonb
+        WHERE id = ${item.id}
+      `;
+      varredura++;
+    }
+  } catch (e) { console.error('varredura release_date:', e); }
+
   return res.status(200).json({
     ok: true,
+    varredura_release_date: varredura,
     processados: resultados.length,
     batch_size: BATCH_SIZE,
     retry_hours: RETRY_HOURS,
