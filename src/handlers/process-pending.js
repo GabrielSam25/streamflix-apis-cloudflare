@@ -264,12 +264,27 @@ export default async function handler(req, res) {
   const t0 = Date.now();
   const resultados = [];
 
-  // 1. Pega N pendentes que já passaram da janela de retry
+  // 1. Pega N pendentes elegíveis. Retry curto no começo (fonte de
+  // lançamento costuma aparecer horas depois, não 24h): 2h, 6h, 12h e só
+  // então RETRY_HOURS. Ordem por prioridade (lançamento recente/popular
+  // primeiro) — antes era last_try_at ASC, ou seja, o pendente velho sem
+  // fonte furava na frente de toda estreia.
+  await sql`ALTER TABLE tmdb_pending
+    ADD COLUMN IF NOT EXISTS priority int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS popularity real,
+    ADD COLUMN IF NOT EXISTS release_date date`;
   const pendentes = await sql`
-    SELECT tmdb_id, media_type, title, year, tries
+    SELECT tmdb_id, media_type, title, year, tries, priority, release_date
     FROM tmdb_pending
-    WHERE last_try_at < NOW() - (${RETRY_HOURS} || ' hours')::interval
-    ORDER BY last_try_at ASC
+    WHERE last_try_at < NOW() - (CASE
+        WHEN tries <= 0 THEN 0
+        WHEN tries = 1 THEN 2
+        WHEN tries = 2 THEN 6
+        WHEN tries = 3 THEN 12
+        ELSE ${RETRY_HOURS}
+      END || ' hours')::interval
+    ORDER BY priority DESC, release_date DESC NULLS LAST,
+             popularity DESC NULLS LAST, last_try_at ASC
     LIMIT ${BATCH_SIZE}
   `;
 
