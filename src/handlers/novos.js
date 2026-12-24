@@ -39,6 +39,7 @@ export default async function handler(req, res) {
         i.first_seen_at
       FROM catalog_items i
       WHERE i.status = 'active' AND i.tmdb_id IS NOT NULL AND i.poster_url IS NOT NULL
+        AND ((i.metadata->>'release_date') IS NULL OR (i.metadata->>'release_date')::date <= CURRENT_DATE)
         AND (${type}::text IS NULL OR i.media_type = ${type}::text)
       ORDER BY i.first_seen_at DESC
       LIMIT ${limit} OFFSET ${offset}
@@ -48,6 +49,7 @@ export default async function handler(req, res) {
       SELECT COUNT(*)::int AS total
       FROM catalog_items i
       WHERE i.status = 'active' AND i.tmdb_id IS NOT NULL AND i.poster_url IS NOT NULL
+        AND ((i.metadata->>'release_date') IS NULL OR (i.metadata->>'release_date')::date <= CURRENT_DATE)
         AND (${type}::text IS NULL OR i.media_type = ${type}::text)
     `;
 
