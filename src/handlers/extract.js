@@ -278,7 +278,7 @@ function finalizeFonte(fonte, proxyBase = PROXY_BASE) {
     ...(fonte._probeReason ? { _probeReason: fonte._probeReason } : {}),
     ...(fonte._fingerprint ? { _fingerprint: fonte._fingerprint } : {}),
     ...(fonte._segProbe ? { _segProbe: fonte._segProbe } : {}),
-    ...(fonte._durationSec ? { _durationSec: fonte._durationSec } : {}),
+    ...(fonte._durationSec ? { _durationSec: fonte._durationSec, _durationPartial: !!fonte._durationPartial } : {}),
     ...(fonte.noProxy ? { noProxy: true } : {}),
     ...(fonte.subtitles ? { subtitles: fonte.subtitles } : {}),
   };
@@ -421,9 +421,20 @@ function analyzeStartBytes(bytes, ct, headers, baseUrl) {
     // já baixada. Sem ENDLIST a soma é só piso (playlist truncada no cap).
     const extinf = [...text.matchAll(/#EXTINF:([0-9.]+)/gi)].map((m) => Number(m[1]) || 0);
     if (extinf.length >= 3) {
-      result.durationSec = Math.round(extinf.reduce((a, b) => a + b, 0));
+      const soma = extinf.reduce((a, b) => a + b, 0);
       // Playlist menor que o cap da sonda veio inteira, mesmo sem ENDLIST.
       result.durationPartial = !/#EXT-X-ENDLIST/i.test(text) && bytes.length >= 60000;
+      result.durationSec = Math.round(soma);
+      if (result.durationPartial) {
+        // Playlist truncada no cap: estima o total pelo tamanho real do
+        // arquivo (linhas de segmento são uniformes). Sem tamanho total,
+        // fica parcial e só reprova se o piso já passou de 110%.
+        const totalPl = Number((headers.get('content-range') || '').split('/')[1] || headers.get('content-length') || 0);
+        if (totalPl > bytes.length) {
+          result.durationSec = Math.round(soma * totalPl / bytes.length);
+          result.durationPartial = false;
+        }
+      }
     }
     if (codecs.some((c) => /hvc1|hev1/.test(c))) {
       result.penalty = 90; result.reason = 'hevc';
