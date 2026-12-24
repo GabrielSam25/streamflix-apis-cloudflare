@@ -950,6 +950,7 @@ const FROST_BASE = (process.env.FROST_BASE || 'https://froststream.cloutteam.com
 const CINELIVRE_BASE = (process.env.CINELIVRE_BASE || 'https://cinelivre.space/k/gk_07KOUs7MW7e4J6tQqUqlVMUMA1bZMwMwhs_FVeD7Yho').replace(/\/$/, '');
 const BSCINE_BASE = (process.env.BSCINE_BASE || 'https://bscine.bsweb.kdns.fr/TvapqLT6Tqu5HVzv0sLHWg').replace(/\/$/, '');
 const VETELA_BASE = (process.env.VETELA_BASE || 'https://addon.vetela.cc/vtl_14a027d5ef31089e38f0396b97495f4c').replace(/\/$/, '');
+const PLEIADES_BASE = (process.env.PLEIADES_BASE || 'https://pleiadesstream.duckdns.org/addon/pleiades').replace(/\/manifest\.json$/i, '').replace(/\/$/, '');
 const STREMIO_PROVIDERS = [
   { name: 'BestCine', base: 'https://bestcine.dpdns.org', timeout: 10000, anyId: false, max: 5 },
   { name: 'Flix-Streams', base: 'https://flixnest.app/flix-streams', timeout: 9000, anyId: true, max: 4 },
@@ -963,6 +964,7 @@ const STREMIO_PROVIDERS = [
   { name: 'King Cine', base: 'https://109-111-47-75.sslip.io', timeout: 13000, anyId: false, max: 8 },
   { name: 'Kydra Web', base: 'https://kydra-addon.vercel.app', timeout: 12000, anyId: false, max: 6 },
   { name: 'Nika', base: 'https://b4b91c1c2864-nika.baby-beamup.club', timeout: 12000, anyId: true, max: 6 },
+  { name: 'PleiadesStream', base: PLEIADES_BASE, timeout: 12000, anyId: true, supportsAnime: true, supportsKitsu: true, max: 8 },
 ];
 const SHIELD_HTML_RE = /abra\s+no\s+(stremio|nuveio)|open\s+in\s+stremio|stremio\s+only|use\s+stremio|shield/i;
 const PROBE_TIMEOUT_MS = 3500;
@@ -1068,19 +1070,21 @@ function mapStream(s, providerName) {
   };
 }
 
-async function runStremio(p, imdb, tmdb, type, season, episode, diag) {
+async function runStremio(p, imdb, tmdb, type, season, episode, diag, { isAnime = false, kitsu = '' } = {}) {
   const started = Date.now();
   try {
     const candidateIds = [];
-    if (imdb) candidateIds.push(imdb);
-    if (p.anyId && tmdb) candidateIds.push(`tmdb:${tmdb}`);
+    if (imdb) candidateIds.push(isAnime && p.supportsAnime ? `${imdb}:${season}:${episode}` : imdb);
+    if (p.anyId && tmdb) candidateIds.push(isAnime && p.supportsAnime ? `tmdb:${tmdb}:${season}:${episode}` : `tmdb:${tmdb}`);
+    if (isAnime && p.supportsKitsu && kitsu) candidateIds.push(`${kitsu}:${episode}`);
     if (!candidateIds.length) { diag[p.name] = { ok: false, reason: 'sem_id' }; return []; }
     let lastResult = null;
     let mapped = [];
+    const addonType = isAnime && p.supportsAnime ? 'anime' : (type === 'movie' ? 'movie' : 'series');
     let usedId = candidateIds[0];
     for (const id of candidateIds) {
       usedId = id;
-      const path = type === 'movie' ? `movie/${id}` : `series/${id}:${season}:${episode}`;
+      const path = addonType === 'movie' ? `movie/${id}` : addonType === 'anime' ? `anime/${id}` : `series/${id}:${season}:${episode}`;
       const r = await fetchAddon(`${p.base}/stream/${path}.json`, p.timeout);
       lastResult = r;
       if (r.ok && r.streams.length) {
@@ -2036,14 +2040,19 @@ async function handlerInner(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   const t0 = Date.now();
   const query = parseQuery(req);
-  const type = /^(tv|series|serie)$/i.test(String(query.type || '')) ? 'tv' : 'movie';
+  const requestedType = String(query.type || '').toLowerCase();
+  const isAnimeRequest = requestedType === 'anime';
+  const type = /^(tv|series|serie|anime)$/i.test(requestedType) ? 'tv' : 'movie';
+  const responseType = isAnimeRequest ? 'anime' : type;
   const tmdbIn = query.tmdb ? Number(query.tmdb) : undefined;
   const imdbIn = /^tt\d+$/i.test(String(query.imdb || '')) ? String(query.imdb).toLowerCase() : '';
+  const kitsuMatch = /^(?:kitsu:)?(\d+)$/i.exec(String(query.kitsu || '').trim());
+  const kitsu = kitsuMatch ? `kitsu:${kitsuMatch[1]}` : '';
   const season = Math.max(1, Number(query.season || 1) | 0);
   const episode = Math.max(1, Number(query.episode || 1) | 0);
   const tmdbKeyFromQuery = String(query.tmdb_key || query.api_key || '').trim();
   const tmdbKey = tmdbKeyFromQuery || process.env.TMDB_API_KEY || '';
-  if (!tmdbIn && !imdbIn) return res.status(400).json({ error: 'Informe tmdb ou imdb' });
+  if (!tmdbIn && !imdbIn && !(isAnimeRequest && kitsu)) return res.status(400).json({ error: 'Informe tmdb ou imdb; para anime, também é possível informar kitsu' });
   try {
     const wanted = parseWantedProviders(query);
     const media = { type, tmdb: tmdbIn, imdb: imdbIn, title: query.title ? String(query.title).trim() : null, originalTitle: query.original_title ? String(query.original_title).trim() : null, year: query.year ? yearOf(query.year) : null };
@@ -2083,7 +2092,7 @@ async function handlerInner(req, res) {
       hypetv: async () => { const url = await getXtreamUrl(XTREAM.hypetv(), media, season, episode, hypeTvDiag); return url ? [{ name: 'HypeTV 1080p DUB', provider: 'HypeTV', url, quality: '1080p', dub: true, kind: /\.m3u8?$/i.test(url) ? 'hls' : 'video' }] : []; },
       stremio: async () => {
         const lists = await Promise.all(STREMIO_PROVIDERS.map((p) =>
-          withDeadline(`stremio:${p.name}`, () => runStremio(p, imdb, tmdb, type, season, episode, stremioDiag), Math.min(p.timeout + 500, msFor('stremio'), budget()), timings, [])
+          withDeadline(`stremio:${p.name}`, () => runStremio(p, imdb, tmdb, type, season, episode, stremioDiag, { isAnime: isAnimeRequest, kitsu }), Math.min(p.timeout + 500, msFor('stremio'), budget()), timings, [])
         ));
         return lists.flat();
       },
@@ -2198,12 +2207,12 @@ async function handlerInner(req, res) {
     
     const allServers = validated;
     return res.status(200).json({
-      success: true, tmdb: tmdb || null, imdb: imdb || null, type,
+      success: true, tmdb: tmdb || null, imdb: imdb || null, type: responseType,
       ...(type === 'tv' ? { season, episode } : {}),
       count: allServers.length, partial: wanted.size < ALL_PROVIDERS.length, providers: active,
       elapsed_ms: Date.now() - t0, complete, early: !complete, early_reason: earlyReason,
       first_source_ms: firstSourceAt, pending: [...pending], order: orderMode,
-      media: { title: media.title, original_title: media.originalTitle, type, tmdb: tmdb || null, imdb: imdb || null, release_year: media.year, season: type === 'tv' ? season : undefined, episode: type === 'tv' ? episode : undefined },
+      media: { title: media.title, original_title: media.originalTitle, type: responseType, tmdb: tmdb || null, imdb: imdb || null, release_year: media.year, season: type === 'tv' ? season : undefined, episode: type === 'tv' ? episode : undefined },
       diagnostics: {
         elapsed_ms: Date.now() - t0, tmdb_ms: tmdbMs, tmdb_skipped: tmdbSkipped, timings,
         deadlines: { provider_ms: PROVIDER_DEADLINE_MS, global_ms: GLOBAL_DEADLINE_MS, override_ms: deadlineOverride || null, by_provider: Object.fromEntries(active.map((n) => [n, msFor(n)])) },
