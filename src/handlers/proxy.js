@@ -338,6 +338,8 @@ function resolveSegmentContentType(rawCt, targetUrl, firstChunk) {
   return rawCt;
 }
 
+const HTML_PAGE_RE = /^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i;
+
 export default async function handler(req, res) {
   setCors(res);
 
@@ -441,7 +443,7 @@ export default async function handler(req, res) {
     const errText = req.method === 'HEAD' ? '' : await upstream.text().catch(() => '');
     await upstream.body?.cancel?.().catch(() => {});
     // Não devolve página HTML de proteção/erro (ex.: "Transmissão Protegida") ao player.
-    if (upstreamCt.toLowerCase().includes('text/html') || /^\s*<(?:!doctype|html)\b/i.test(errText)) {
+    if (upstreamCt.toLowerCase().includes('text/html') || HTML_PAGE_RE.test(errText)) {
       return res.status(502).json({ error: `Fonte protegida ou indisponível (HTTP ${upstream.status})` });
     }
     return res.status(upstream.status).send(errText);
@@ -536,8 +538,13 @@ export default async function handler(req, res) {
 
   // Página HTML de proteção/erro (ex.: "Transmissão Protegida") não pode ir ao player
   // como se fosse vídeo. Segmentos TS disfarçados de .css/.html continuam passando.
+  // CDNs como nensec.xyz servem TS com Content-Type: text/html; em Range no meio do
+  // arquivo (ex.: bytes=32768-) o 1º byte não é 0x47, então só barra se o corpo
+  // realmente parecer HTML (ou se não for Range parcial nem URL disfarçada).
   const firstIsTs = isMpegTsChunk(firstChunk);
-  if (!firstIsTs && (/^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(peekStr) || upstreamCt.toLowerCase().includes('text/html'))) {
+  const looksHtml = HTML_PAGE_RE.test(peekStr);
+  const partialRange = upstream.status === 206 || !!headers.Range;
+  if (!firstIsTs && (looksHtml || (!partialRange && upstreamCt.toLowerCase().includes('text/html') && !DISGUISED_TS_EXT_RE.test(effectiveUrl)))) {
     reader.cancel().catch(() => {});
     return res.status(502).json({ error: 'Fonte protegida ou indisponível: página HTML no lugar do vídeo' });
   }
