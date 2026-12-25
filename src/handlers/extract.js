@@ -678,32 +678,59 @@ async function getRedeFlixSources(tmdb, type, season, episode, diag = {}) {
 }
 
 // ============ REDECANAIS ============
-const REDECANAIS_BASE = 'https://redecanaisbr.com';
-const REDECANAIS_VERSIONS = ['dublado', 'legendado', 'default'];
-async function getRedeCanaisSources(tmdb, type, season, episode, diag = {}) {
+// A página do filme/episódio tem 2 players: /tv/... (RedeMuvi) e /sb.php (StreamBetter).
+// O /sb.php resolve pelo TMDB e devolve MP4 direto (URL assinada no Cloudflare R2):
+//   séries: /sb.php?serie={tmdb}&t={temporada}&e={episodio}&json=1
+//   filmes: /sb.php?filme={tmdb}&json=1
+// Legenda (quando a fonte tem): /sb.php?...&leg={índice da fonte} -> VTT.
+// O /api/resolve antigo foi desativado (410).
+const REDECANAIS_BASE = (process.env.REDECANAIS_BASE || 'https://redecanaisbr4.com').replace(/\/$/, '');
+async function getRedeCanaisSources(tmdb, type, season, episode, diag = {}, proxyBase = '') {
   if (!tmdb) { diag.status = 'sem_tmdb'; return []; }
+  diag.base = REDECANAIS_BASE;
   const isTv = type === 'tv' || type === 'series';
   const s = Math.max(1, Number(season || 1) | 0);
   const e = Math.max(1, Number(episode || 1) | 0);
-  const resolveUrl = isTv ? `${REDECANAIS_BASE}/api/resolve/tv/${tmdb}/${s}/${e}` : `${REDECANAIS_BASE}/api/resolve/movie/${tmdb}`;
+  const query = isTv ? `serie=${encodeURIComponent(tmdb)}&t=${s}&e=${e}` : `filme=${encodeURIComponent(tmdb)}`;
+  const sbUrl = `${REDECANAIS_BASE}/sb.php?${query}`;
+  diag.sb_url = sbUrl;
   try {
-    const r = await rjson(resolveUrl, { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' } }, 8000);
+    const r = await rjson(`${sbUrl}&json=1`, { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json, text/javascript, */*; q=0.01', Referer: sbUrl } }, 8000);
     const data = r.data;
-    if (!data || data.error || data.available !== true) {
+    if (!data || data.ok !== true || !Array.isArray(data.fontes)) {
       diag.status = 'nao_encontrado';
-      if (data?.error) diag.error = String(data.error).slice(0, 120);
+      diag.error = r.error ? String(r.error).slice(0, 120) : `http_${r.status}`;
       return [];
     }
-    const versions = data.versions || {};
+    const base = (proxyBase || PROXY_BASE || '').replace(/\/$/, '');
     const out = [];
-    for (const v of REDECANAIS_VERSIONS) {
-      if (!versions[v]?.available) continue;
-      const playUrl = isTv ? `${REDECANAIS_BASE}/api/play/tv/${tmdb}/${s}/${e}?audio=${v}` : `${REDECANAIS_BASE}/api/play/movie/${tmdb}?audio=${v}`;
-      out.push({ name: v === 'dublado' ? 'RedeCanais MP4 DUB' : v === 'legendado' ? 'RedeCanais MP4 LEG' : 'RedeCanais MP4', provider: 'RedeCanais', url: playUrl, quality: null, dub: v === 'dublado', kind: 'video', trusted: true, referer: 'https://redecanaisbr.com/', origin: 'https://redecanaisbr.com', userAgent: BROWSER_UA });
-    }
+    data.fontes.forEach((f, idx) => {
+      if (!f || !f.url || !/^https?:\/\//i.test(f.url)) return;
+      const isD = f.audio === 'dublado';
+      const isLeg = f.audio === 'legendado';
+      const tag = isD ? 'DUB' : isLeg ? 'LEG' : 'VR';
+      const subtitles = [];
+      if (f.leg) {
+        const legUrl = `${sbUrl}&leg=${idx}`;
+        subtitles.push({ label: f.legnom || 'Português', lang: f.leglng || 'pt', url: base ? `${base}/api/proxy?url=${encodeURIComponent(legUrl)}&ref=${encodeURIComponent(sbUrl)}` : legUrl });
+      }
+      out.push({
+        name: `RedeCanais ${isTv ? `${s}x${e} ` : ''}MP4 ${tag}`,
+        provider: 'RedeCanais',
+        url: f.url,
+        quality: null,
+        dub: isD,
+        kind: 'video',
+        trusted: true,
+        referer: sbUrl,
+        origin: REDECANAIS_BASE,
+        userAgent: BROWSER_UA,
+        ...(subtitles.length ? { subtitles } : {}),
+      });
+    });
     diag.status = out.length ? 'sucesso' : 'nao_encontrado';
     diag.total = out.length;
-    diag.title = data.title || null;
+    diag.title = data.titulo || null;
     return out;
   } catch (err) {
     diag.status = 'erro';
@@ -1830,7 +1857,21 @@ async function resolveVaiquecolEmbed(embedUrl, diag = {}, opts = {}) {
   if (!ok && RELAY_URL && !/budget/i.test(lastPreview)) ok = await tryGetVideo(true);
   const masterUrl = securedLink || videoSource;
   if (!ok || !masterUrl) { diag.getVideo_error = lastPreview || 'sem_securedLink'; return null; }
-  return { url: masterUrl, securedLink, videoSource, getVideoVia, subtitles, embedOrigin, referer: `${embedOrigin}/`, forceRelay: getVideoVia === 'relay' };
+  let quality = 'HD';
+  try {
+    const mTracked = await rfetchTracked(masterUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Referer': `${embedOrigin}/` } }, { directTimeoutMs, forceRelay: getVideoVia === 'relay' });
+    if (mTracked.res.ok) {
+      const mText = await mTracked.res.text();
+      const rm = /RESOLUTION=(\d+)x(\d+)/i.exec(mText);
+      const nm = /NAME="(\d{3,4}p)"/i.exec(mText);
+      if (rm) quality = `${rm[2]}p`;
+      else if (nm) quality = nm[1];
+    } else {
+      await mTracked.res.body?.cancel?.().catch(() => {});
+    }
+  } catch { /* mantém HD */ }
+  diag.qualidade = quality;
+  return { url: masterUrl, securedLink, videoSource, getVideoVia, subtitles, embedOrigin, referer: `${embedOrigin}/`, quality, forceRelay: getVideoVia === 'relay' };
 }
 async function plenofluVaiquecolEmbed(pageUrl, isTv, diag = {}) {
   const pageRes = await rfetch(pageUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': `${PLENOFLU_BASE}/` } }, { directTimeoutMs: 8000 });
@@ -1906,10 +1947,10 @@ async function getPobreflixSources(imdb, tmdb, type, season, episode, diag = {})
   const buildSource = (src, audio) => {
     const isLeg = audio === 'legendado';
     return {
-      name: `Pobreflix ${isTv ? `${s}x${e} ` : ''}Vaiquecol 1080p ${isLeg ? 'LEG' : 'DUB'} [HLS]`,
+      name: `Pobreflix ${isTv ? `${s}x${e} ` : ''}Vaiquecol ${src.quality || 'HD'} ${isLeg ? 'LEG' : 'DUB'} [HLS]`,
       provider: 'Pobreflix',
       url: src.url,
-      quality: '1080p',
+      quality: src.quality || 'HD',
       dub: !isLeg,
       kind: 'hls',
       trusted: true,
@@ -2256,7 +2297,7 @@ async function handlerInner(req, res) {
       vaiquecol: () => getVaiquecolSources(tmdb, type, season, episode, vaiquecolDiag),
       pobreflix: () => getPobreflixSources(imdb, tmdb, type, season, episode, pobreflixDiag),
       cineveo: () => getCineveoSources(media, season, episode, cineveoDiag),
-      redecanais: () => getRedeCanaisSources(tmdb, type, season, episode, redecanaisDiag),
+      redecanais: () => getRedeCanaisSources(tmdb, type, season, episode, redecanaisDiag, proxyBase),
       veyra: () => getVeyraSources(tmdb, imdb, type, season, episode, query.veyra_token, veyraDiag),
       novelas: () => { if (type !== 'tv') { novelasDiag.status = 'so_serie'; return []; } return getNovelasFlixSources({ tmdb, title: media.title, season, episode, diag: novelasDiag }); },
       brflix: () => getAllBrflixResolvers(media, season, episode, brflixDiag),
