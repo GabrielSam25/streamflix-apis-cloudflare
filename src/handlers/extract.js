@@ -172,11 +172,13 @@ function buildRelayTarget(url) {
 }
 
 async function rfetchTracked(url, init = {}, opts = {}) {
-  const { relay = true, forceRelay = false } = opts;
+  const { relay = true, forceRelay = false, probeOverflow = false } = opts;
   const directTimeoutMs = Math.min(opts.directTimeoutMs ?? RELAY_DIRECT_TIMEOUT_MS, DIRECT_MAX_MS);
   const relayTimeoutMs = Math.min(opts.relayTimeoutMs ?? RELAY_TIMEOUT_MS, RELAY_MAX_MS);
   const runFetch = async (target, timeoutMs, extraHeaders = {}, kind = 'provider') => {
-    if (!claimSubrequest(kind)) return { ok: false, error: 'subrequest_budget', budget: true };
+    // probeOverflow: fluxo crítico e curto (ex.: Pobreflix) pode usar a reserva
+    // da sonda quando o teto dos provedores já estourou.
+    if (!claimSubrequest(kind) && !(probeOverflow && claimSubrequest('probe'))) return { ok: false, error: 'subrequest_budget', budget: true };
     const c = new AbortController();
     const t = setTimeout(() => c.abort(), timeoutMs);
     try {
@@ -1752,16 +1754,16 @@ function plenofluSubtitles(html) {
 async function resolveVaiquecolEmbed(embedUrl, diag = {}, opts = {}) {
   const maxHashes = Math.max(1, Number(opts.maxHashes || VAQUECOL_MAX_HASHES || 2));
   const directTimeoutMs = Number(opts.directTimeoutMs || 8000);
-  const preferRelay = !!RELAY_URL;
+  const preferRelay = false; // direto primeiro; o rfetchTracked já cai no relay quando precisa
   const homeOrigin = (() => { try { return new URL(PLENOFLU_BASE).origin; } catch { return 'https://plenoflu.com'; } })();
   let cookies = '';
   const fetchEmbed = async (targetUrl, ref, forceRelayFlag) => {
-    const tracked = await rfetchTracked(targetUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': ref, ...(cookies ? { 'Cookie': cookies } : {}) } }, { directTimeoutMs, forceRelay: forceRelayFlag });
+    const tracked = await rfetchTracked(targetUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': ref, ...(cookies ? { 'Cookie': cookies } : {}) } }, { directTimeoutMs, forceRelay: forceRelayFlag, probeOverflow: true });
     cookies = mergeCookies(cookies, extractCookieHeader(tracked.res));
     return tracked;
   };
   let embedTracked = await fetchEmbed(embedUrl, `${homeOrigin}/`, preferRelay);
-  if (!embedTracked.res.ok && preferRelay) { cookies = ''; embedTracked = await fetchEmbed(embedUrl, `${homeOrigin}/`, false); }
+  if (!embedTracked.res.ok && RELAY_URL) { cookies = ''; embedTracked = await fetchEmbed(embedUrl, `${homeOrigin}/`, true); }
   diag.embed_via = embedTracked.via;
   if (!embedTracked.res.ok) { diag.embed_status = embedTracked.res.status; return null; }
   let embedHtml = await embedTracked.res.text();
@@ -1798,7 +1800,14 @@ async function resolveVaiquecolEmbed(embedUrl, diag = {}, opts = {}) {
     for (const hash of hashList) {
       const videoApi = `${embedOrigin}/player/index.php?data=${hash}&do=getVideo`;
       for (const rVal of rAttempts) {
-        const vTracked = await rfetchTracked(videoApi, { method: 'POST', headers: { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': embedOrigin, 'Referer': finalEmbedUrl, 'X-Requested-With': 'XMLHttpRequest', ...(cookies ? { 'Cookie': cookies } : {}) }, body: `hash=${encodeURIComponent(hash)}&r=${encodeURIComponent(rVal)}` }, { directTimeoutMs, forceRelay: useForceRelay });
+        let vTracked;
+        try {
+          vTracked = await rfetchTracked(videoApi, { method: 'POST', headers: { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': embedOrigin, 'Referer': finalEmbedUrl, 'X-Requested-With': 'XMLHttpRequest', ...(cookies ? { 'Cookie': cookies } : {}) }, body: `hash=${encodeURIComponent(hash)}&r=${encodeURIComponent(rVal)}` }, { directTimeoutMs, forceRelay: useForceRelay, probeOverflow: true });
+        } catch (e) {
+          lastPreview = String(e?.message || e).slice(0, 140);
+          if (/budget/i.test(lastPreview)) return false;
+          continue;
+        }
         if (!vTracked.res.ok) { lastPreview = `http_${vTracked.res.status}(${vTracked.via})`; continue; }
         const rawText = await vTracked.res.text();
         let vData = null;
@@ -1817,8 +1826,8 @@ async function resolveVaiquecolEmbed(embedUrl, diag = {}, opts = {}) {
     }
     return false;
   };
-  let ok = await tryGetVideo(preferRelay);
-  if (!ok && preferRelay) ok = await tryGetVideo(false);
+  let ok = await tryGetVideo(false);
+  if (!ok && RELAY_URL && !/budget/i.test(lastPreview)) ok = await tryGetVideo(true);
   const masterUrl = securedLink || videoSource;
   if (!ok || !masterUrl) { diag.getVideo_error = lastPreview || 'sem_securedLink'; return null; }
   return { url: masterUrl, securedLink, videoSource, getVideoVia, subtitles, embedOrigin, referer: `${embedOrigin}/`, forceRelay: getVideoVia === 'relay' };
