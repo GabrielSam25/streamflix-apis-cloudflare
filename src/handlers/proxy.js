@@ -340,6 +340,272 @@ function resolveSegmentContentType(rawCt, targetUrl, firstChunk) {
 
 const HTML_PAGE_RE = /^\s*<(?:!doctype\s+html|html\b|head\b|body\b)/i;
 
+// ============ MUX TS (áudio + vídeo numa única faixa) ============
+// Origem tipo vaiquecol/nensec entrega o vídeo num TS (4s) e o áudio em outro
+// TS separado (10s). Player nativo (Chrome Android / MediaPlayer) trava ao
+// buscar tempo porque os cortes não batem. Aqui o proxy junta os dois num TS
+// só, com PAT/PMT próprios e PIDs 256 (vídeo) e 257 (áudio).
+const MUX_V_PID = 0x0100;
+const MUX_A_PID = 0x0101;
+
+function crc32Mpeg(buf) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i] << 24;
+    for (let k = 0; k < 8; k++) {
+      crc = (crc & 0x80000000) ? ((crc << 1) ^ 0x04C11DB7) : (crc << 1);
+    }
+  }
+  return crc >>> 0;
+}
+
+function buildPatPacket(cc = 0) {
+  const sec = Buffer.alloc(16);
+  sec[0] = 0x00;
+  sec.writeUInt16BE(0xB00D, 1);
+  sec.writeUInt16BE(0x0001, 3);
+  sec[5] = 0xC1; sec[6] = 0; sec[7] = 0;
+  sec.writeUInt16BE(0x0001, 8);
+  sec.writeUInt16BE(0xF000, 10);
+  sec.writeUInt32BE(crc32Mpeg(sec.subarray(0, 12)), 12);
+  const pkt = Buffer.alloc(188, 0xFF);
+  pkt[0] = 0x47; pkt[1] = 0x40; pkt[2] = 0x00; pkt[3] = 0x10 | (cc & 0x0F); pkt[4] = 0x00;
+  sec.copy(pkt, 5);
+  return pkt;
+}
+
+function buildPmtPacket(cc = 0) {
+  const sec = Buffer.alloc(26);
+  sec[0] = 0x02;
+  sec.writeUInt16BE(0xB017, 1);
+  sec.writeUInt16BE(0x0001, 3);
+  sec[5] = 0xC1; sec[6] = 0; sec[7] = 0;
+  sec.writeUInt16BE(0xE100, 8); // PCR PID = vídeo (256)
+  sec.writeUInt16BE(0xF000, 10);
+  let i = 12;
+  sec[i++] = 0x1B; sec.writeUInt16BE(0xE100, i); i += 2; sec.writeUInt16BE(0xF000, i); i += 2; // H.264
+  sec[i++] = 0x0F; sec.writeUInt16BE(0xE101, i); i += 2; sec.writeUInt16BE(0xF000, i); i += 2; // AAC ADTS
+  sec.writeUInt32BE(crc32Mpeg(sec.subarray(0, i)), i);
+  const pkt = Buffer.alloc(188, 0xFF);
+  pkt[0] = 0x47; pkt[1] = 0x50; pkt[2] = 0x00; pkt[3] = 0x10 | (cc & 0x0F); pkt[4] = 0x00; // PID 0x1000 (PMT)
+  sec.copy(pkt, 5);
+  return pkt;
+}
+
+function findEsPid(buf) {
+  const counts = new Map();
+  for (let o = 0; o + 188 <= buf.length; o += 188) {
+    if (buf[o] !== 0x47) continue;
+    const pid = ((buf[o + 1] & 0x1F) << 8) | buf[o + 2];
+    if (pid === 0 || pid === 17 || pid === 4096 || pid === 0x1FFF) continue;
+    counts.set(pid, (counts.get(pid) || 0) + 1);
+  }
+  let best = 0, n = 0;
+  for (const [p, c] of counts) if (c > n) { best = p; n = c; }
+  return best;
+}
+
+function parsePesGroups(buf, esPid) {
+  const groups = [];
+  let cur = null;
+  for (let o = 0; o + 188 <= buf.length; o += 188) {
+    if (buf[o] !== 0x47) continue;
+    const pid = ((buf[o + 1] & 0x1F) << 8) | buf[o + 2];
+    if (pid !== esPid) continue;
+    const afc = (buf[o + 3] >> 4) & 3;
+    if (afc === 2) continue;
+    let p = o + 4;
+    if (afc === 3) p += 1 + buf[o + 4];
+    if (p >= o + 188) continue;
+    if (buf[o + 1] & 0x40) {
+      cur = { pts: null, packets: [] };
+      groups.push(cur);
+      if (p + 14 <= o + 188 && buf[p] === 0 && buf[p + 1] === 0 && buf[p + 2] === 1 && (buf[p + 7] & 0x80)) {
+        const pts = ((buf[p + 9] >> 1) & 7) * 1073741824 + buf[p + 10] * 4194304
+          + ((buf[p + 11] >> 1) & 0x7F) * 32768 + buf[p + 12] * 128 + ((buf[p + 13] >> 1) & 0x7F);
+        cur.pts = pts;
+      }
+    }
+    if (cur) cur.packets.push(buf.subarray(o, o + 188));
+  }
+  return groups;
+}
+
+function muxTs(videoBuf, audioBufs, adDur = 4.004) {
+  const vPid = findEsPid(videoBuf);
+  if (!vPid) return null;
+  const vGroups = parsePesGroups(videoBuf, vPid).filter((g) => g.pts != null && g.packets.length);
+  if (!vGroups.length) return null;
+  const vStart = vGroups[0].pts;
+  const vLast = vGroups[vGroups.length - 1].pts;
+  const vEnd = Math.max(vStart + Math.round(adDur * 90000), vLast + 900);
+  const aGroups = [];
+  for (const ab of audioBufs) {
+    const aPid = findEsPid(ab);
+    if (!aPid) continue;
+    for (const g of parsePesGroups(ab, aPid)) {
+      if (g.pts != null && g.pts >= vStart && g.pts < vEnd && g.packets.length) aGroups.push(g);
+    }
+  }
+  aGroups.sort((a, b) => a.pts - b.pts);
+  const merged = [
+    ...vGroups.map((g) => ({ pts: g.pts, packets: g.packets, audio: false })),
+    ...aGroups.map((g) => ({ pts: g.pts, packets: g.packets, audio: true })),
+  ].sort((a, b) => a.pts - b.pts);
+
+  const out = [];
+  let patCC = 0, pmtCC = 0, vCC = 0, aCC = 0, sincePsi = 0;
+  const emitPsi = () => {
+    out.push(buildPatPacket(patCC)); patCC = (patCC + 1) & 0x0F;
+    out.push(buildPmtPacket(pmtCC)); pmtCC = (pmtCC + 1) & 0x0F;
+    sincePsi = 0;
+  };
+  emitPsi();
+  for (const g of merged) {
+    if (sincePsi >= 120) emitPsi();
+    sincePsi++;
+    const pid = g.audio ? MUX_A_PID : MUX_V_PID;
+    for (const src of g.packets) {
+      const pk = Buffer.from(src);
+      pk[1] = (pk[1] & 0xE0) | ((pid >> 8) & 0x1F);
+      pk[2] = pid & 0xFF;
+      const hasPayload = (pk[3] & 0x10) !== 0;
+      if (g.audio) {
+        if (hasPayload) { pk[3] = (pk[3] & 0xF0) | aCC; aCC = (aCC + 1) & 0x0F; }
+        else pk[3] = (pk[3] & 0xF0) | aCC;
+      } else {
+        if (hasPayload) { pk[3] = (pk[3] & 0xF0) | vCC; vCC = (vCC + 1) & 0x0F; }
+        else pk[3] = (pk[3] & 0xF0) | vCC;
+      }
+      out.push(pk);
+    }
+  }
+  return Buffer.concat(out);
+}
+
+function parseAudioSegments(audioText, audioBase) {
+  const lines = String(audioText || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const segs = [];
+  let t = 0, dur = 0;
+  for (const raw of lines) {
+    const l = raw.trim();
+    if (!l) continue;
+    if (l.startsWith('#EXTINF:')) {
+      const m = /^#EXTINF:\s*([\d.]+)/i.exec(l);
+      dur = m ? parseFloat(m[1]) : 0;
+      continue;
+    }
+    if (l.startsWith('#')) continue;
+    let abs;
+    try { abs = new URL(l, audioBase).href; } catch { continue; }
+    segs.push({ url: abs, start: t, end: t + dur });
+    t += dur;
+    dur = 0;
+  }
+  return segs;
+}
+
+function pickMuxAudioUri(lines) {
+  const audios = [];
+  for (const raw of lines) {
+    const l = raw.trim();
+    if (!/^#EXT-X-MEDIA:/i.test(l) || !/TYPE=AUDIO/i.test(l)) continue;
+    const m = /URI="([^"]+)"/i.exec(l);
+    if (!m) continue;
+    audios.push({ uri: m[1], pt: /LANGUAGE="por"|NAME="Portuguese"/i.test(l) });
+  }
+  return (audios.find((a) => a.pt) || audios[0])?.uri || null;
+}
+
+function rewriteMasterMuxed(text, baseUrl, proxyBase, opts) {
+  const clean = text.replace(/^\uFEFF/, '');
+  const lines = clean.split(/\r?\n/);
+  const chosen = pickMuxAudioUri(lines);
+  if (!chosen) return rewriteM3u8(text, baseUrl, proxyBase, opts);
+  let audioAbs;
+  try { audioAbs = new URL(chosen, baseUrl).href; } catch { return rewriteM3u8(text, baseUrl, proxyBase, opts); }
+  const out = [];
+  let expectUri = false;
+  for (const raw of lines) {
+    const l = raw.trim();
+    if (!l) { out.push(''); continue; }
+    if (/^#EXT-X-MEDIA:/i.test(l) && /TYPE=AUDIO/i.test(l)) continue; // vai muxado no vídeo
+    if (/^#EXT-X-STREAM-INF:/i.test(l)) {
+      const cleaned = l
+        .replace(/,?\s*AUDIO="[^"]*"/i, '')
+        .replace(/,,+/g, ',')
+        .replace(/:,/, ':');
+      out.push(cleaned);
+      expectUri = true;
+      continue;
+    }
+    if (l.startsWith('#')) {
+      out.push(l.replace(/URI="([^"]+)"/g, (m, u) => {
+        try { return `URI="${buildProxyUrl(proxyBase, new URL(u, baseUrl).href, opts)}"`; } catch { return m; }
+      }));
+      continue;
+    }
+    let abs;
+    try { abs = new URL(l, baseUrl).href; } catch { out.push(l); continue; }
+    if (expectUri) {
+      expectUri = false;
+      out.push(`${buildProxyUrl(proxyBase, abs, opts)}&muxAudio=${encodeURIComponent(audioAbs)}`);
+    } else {
+      out.push(buildProxyUrl(proxyBase, abs, opts));
+    }
+  }
+  return out.join('\n');
+}
+
+function rewriteVideoForMux(text, baseUrl, proxyBase, opts, audioText, audioAbsUrl) {
+  const audioSegs = parseAudioSegments(audioText, audioAbsUrl);
+  if (!audioSegs.length) return rewriteM3u8(text, baseUrl, proxyBase, opts);
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const out = [];
+  let time = 0, dur = 0;
+  for (const raw of lines) {
+    const l = raw.trim();
+    if (!l) { out.push(''); continue; }
+    if (l.startsWith('#EXTINF:')) {
+      const m = /^#EXTINF:\s*([\d.]+)/i.exec(l);
+      dur = m ? parseFloat(m[1]) : 0;
+      out.push(l);
+      continue;
+    }
+    if (l.startsWith('#')) {
+      out.push(l.replace(/URI="([^"]+)"/g, (m, u) => {
+        try { return `URI="${buildProxyUrl(proxyBase, new URL(u, baseUrl).href, opts)}"`; } catch { return m; }
+      }));
+      continue;
+    }
+    let abs;
+    try { abs = new URL(l, baseUrl).href; } catch { out.push(l); time += dur; dur = 0; continue; }
+    const segDur = dur > 0 ? dur : 4;
+    const vStart = time, vEnd = time + segDur;
+    const overlapping = audioSegs.filter((s) => s.end >= vStart - 1.5 && s.start <= vEnd + 1.5).slice(0, 3);
+    const pu = buildProxyUrl(proxyBase, abs, opts);
+    if (overlapping.length) {
+      const urls = overlapping.map((s) => s.url).join('|');
+      out.push(`${pu}&ad=${encodeURIComponent(String(segDur))}&a=${encodeURIComponent(urls)}`);
+    } else {
+      out.push(pu);
+    }
+    time = vEnd;
+    dur = 0;
+  }
+  return out.join('\n');
+}
+
+async function fetchUpstreamBinary(url, headers, opts) {
+  const r = await rfetch(url, { method: 'GET', headers }, opts);
+  if (!r.ok || !r.res.ok) {
+    const status = r.res?.status || 0;
+    await r.res?.body?.cancel?.().catch(() => {});
+    throw new Error(`upstream_${status || r.error || 'erro'}`);
+  }
+  return Buffer.from(await r.res.arrayBuffer());
+}
+
 export default async function handler(req, res) {
   setCors(res);
 
@@ -390,10 +656,12 @@ export default async function handler(req, res) {
     }
   } catch {}
 
-  // Nunca encaminha "Range: bytes=0-" ao upstream/relay para evitar 206 sem Content-Range
+  // Nunca encaminha "Range: bytes=0-" ao upstream/relay para evitar 206 sem Content-Range.
+  // No segmento muxado (a=...) o Range é aplicado depois, no TS gerado.
   const clientRange = String(req.headers.range || '').trim();
   const isRealPartialRange = /^bytes=\d+-\d+$/i.test(clientRange) || /^bytes=[1-9]\d*-$/i.test(clientRange);
-  if (isRealPartialRange) {
+  const isMuxSegment = !!reqUrl.searchParams.get('a');
+  if (isRealPartialRange && !isMuxSegment) {
     headers.Range = clientRange;
   }
 
@@ -456,6 +724,47 @@ export default async function handler(req, res) {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=300');
     return res.status(200).end();
+  }
+
+  // Segmento muxado: junta o TS de vídeo com o(s) TS de áudio e devolve um TS só.
+  if (isMuxSegment) {
+    const audioList = String(reqUrl.searchParams.get('a') || '').split('|').filter(Boolean);
+    const adDur = Math.max(0.5, Math.min(20, Number(reqUrl.searchParams.get('ad')) || 4.004));
+    let videoBuf;
+    try {
+      videoBuf = Buffer.from(await upstream.arrayBuffer());
+    } catch (e) {
+      return res.status(502).json({ error: `Erro ao ler vídeo: ${e.message}` });
+    }
+    const audioHeaders = { ...headers };
+    delete audioHeaders.Range;
+    const audioOpts = { forceRelay: forceRelay || fetched.via === 'relay' };
+    const audioBufs = [];
+    for (const au of audioList.slice(0, 3)) {
+      try {
+        audioBufs.push(await fetchUpstreamBinary(au, audioHeaders, audioOpts));
+      } catch { /* tenta com os outros segmentos de áudio */ }
+    }
+    const muxed = audioBufs.length ? muxTs(videoBuf, audioBufs, adDur) : null;
+    if (!muxed) return res.status(502).json({ error: 'Falha ao montar segmento muxado' });
+    res.setHeader('Content-Type', 'video/mp2t');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    const rm = /^bytes=(\d+)-(\d*)$/i.exec(clientRange);
+    if (rm && !(Number(rm[1]) === 0 && rm[2] === '')) {
+      const start = Number(rm[1]);
+      const end = rm[2] ? Math.min(Number(rm[2]), muxed.length - 1) : muxed.length - 1;
+      if (start < muxed.length && start <= end) {
+        const chunk = muxed.subarray(start, end + 1);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${muxed.length}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        return res.status(206).end(chunk);
+      }
+      res.setHeader('Content-Range', `bytes */${muxed.length}`);
+      return res.status(416).end();
+    }
+    res.setHeader('Content-Length', String(muxed.length));
+    return res.status(200).end(muxed);
   }
 
   if (!upstream.body) {
@@ -523,13 +832,33 @@ export default async function handler(req, res) {
     try { sourceHostSet.add(new URL(targetUrl).hostname.toLowerCase()); } catch {}
     try { sourceHostSet.add(new URL(effectiveUrl).hostname.toLowerCase()); } catch {}
 
-    const rewritten = rewriteM3u8(rawText, effectiveUrl, getProxyBase(req), {
+    const baseOpts = {
       ref,
       origin,
       ua,
       relay: forceRelay || fetched.via === 'relay',
       sourceHostSet,
-    });
+    };
+    const proxyBase = getProxyBase(req);
+    const muxAudio = reqUrl.searchParams.get('muxAudio');
+    let rewritten;
+    if (!muxAudio && /^#EXT-X-STREAM-INF:/m.test(rawText) && /^#EXT-X-MEDIA:.*TYPE=AUDIO/im.test(rawText)) {
+      rewritten = rewriteMasterMuxed(rawText, effectiveUrl, proxyBase, baseOpts);
+    } else if (muxAudio) {
+      let audioText = '';
+      try {
+        const audioHeaders = { ...headers };
+        delete audioHeaders.Range;
+        const ar = await rfetch(muxAudio, { method: 'GET', headers: audioHeaders }, { forceRelay });
+        if (ar.ok && ar.res.ok) audioText = await ar.res.text();
+        else await ar.res?.body?.cancel?.().catch(() => {});
+      } catch { /* mux sem áudio: devolve playlist normal */ }
+      rewritten = audioText
+        ? rewriteVideoForMux(rawText, effectiveUrl, proxyBase, baseOpts, audioText, muxAudio)
+        : rewriteM3u8(rawText, effectiveUrl, proxyBase, baseOpts);
+    } else {
+      rewritten = rewriteM3u8(rawText, effectiveUrl, proxyBase, baseOpts);
+    }
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
