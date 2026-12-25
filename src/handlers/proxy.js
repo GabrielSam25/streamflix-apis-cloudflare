@@ -418,12 +418,16 @@ function parsePesGroups(buf, esPid) {
     if (afc === 3) p += 1 + buf[o + 4];
     if (p >= o + 188) continue;
     if (buf[o + 1] & 0x40) {
-      cur = { pts: null, packets: [] };
+      cur = { pts: null, dts: null, packets: [] };
       groups.push(cur);
       if (p + 14 <= o + 188 && buf[p] === 0 && buf[p + 1] === 0 && buf[p + 2] === 1 && (buf[p + 7] & 0x80)) {
         const pts = ((buf[p + 9] >> 1) & 7) * 1073741824 + buf[p + 10] * 4194304
           + ((buf[p + 11] >> 1) & 0x7F) * 32768 + buf[p + 12] * 128 + ((buf[p + 13] >> 1) & 0x7F);
         cur.pts = pts;
+        if ((buf[p + 7] & 0xC0) === 0xC0 && p + 19 <= o + 188) {
+          cur.dts = ((buf[p + 14] >> 1) & 7) * 1073741824 + buf[p + 15] * 4194304
+            + ((buf[p + 16] >> 1) & 0x7F) * 32768 + buf[p + 17] * 128 + ((buf[p + 18] >> 1) & 0x7F);
+        }
       }
     }
     if (cur) cur.packets.push(buf.subarray(o, o + 188));
@@ -436,8 +440,8 @@ function muxTs(videoBuf, audioBufs, adDur = 4.004) {
   if (!vPid) return null;
   const vGroups = parsePesGroups(videoBuf, vPid).filter((g) => g.pts != null && g.packets.length);
   if (!vGroups.length) return null;
-  const vStart = vGroups[0].pts;
-  const vLast = vGroups[vGroups.length - 1].pts;
+  const vStart = Math.min(...vGroups.map((g) => g.pts));
+  const vLast = Math.max(...vGroups.map((g) => g.pts));
   const vEnd = Math.max(vStart + Math.round(adDur * 90000), vLast + 900);
   const aGroups = [];
   for (const ab of audioBufs) {
@@ -448,10 +452,12 @@ function muxTs(videoBuf, audioBufs, adDur = 4.004) {
     }
   }
   aGroups.sort((a, b) => a.pts - b.pts);
+  // Vídeo tem B-frames: PTS não é monotônico. A ordem de decodificação é a
+  // ordem do arquivo (DTS), então o merge usa DTS no vídeo e PTS no áudio.
   const merged = [
-    ...vGroups.map((g) => ({ pts: g.pts, packets: g.packets, audio: false })),
-    ...aGroups.map((g) => ({ pts: g.pts, packets: g.packets, audio: true })),
-  ].sort((a, b) => a.pts - b.pts);
+    ...vGroups.map((g) => ({ key: g.dts ?? g.pts, packets: g.packets, audio: false })),
+    ...aGroups.map((g) => ({ key: g.pts, packets: g.packets, audio: true })),
+  ].sort((a, b) => (a.key - b.key) || ((a.audio ? 1 : 0) - (b.audio ? 1 : 0)));
 
   const out = [];
   let patCC = 0, pmtCC = 0, vCC = 0, aCC = 0, sincePsi = 0;
