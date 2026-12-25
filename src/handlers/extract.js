@@ -1725,13 +1725,148 @@ async function getVaiquecolSources(tmdb, type, season, episode, diag = {}) {
 }
 
 // ============ POBREFLIX ============
-// Página do Pobreflix (pobreflixtv.productions) -> plenoflu.
-// Canais da página: {PLENOFLU_BASE}/tvshow/{tmdb}/{temporada}/{episodio} (séries)
-//                   {PLENOFLU_BASE}/movie/{imdb|tmdb} (filmes)
-// No plenoflu: getOptions (séries) ou os data-id do HTML (filmes) listam os provedores;
-// getPlayer devolve a URL do embed em base64. O provedor pobreflix retorna esses links do
-// plenoflu (kind 'embed', sem proxy), sem resolver o embed até o HLS final.
-const POBREFLIX_MAX_PLAYERS = Math.max(1, Number(process.env.POBREFLIX_MAX_PLAYERS || 6));
+// Pobreflix (pobreflixtv.productions) -> plenoflu -> vaiquecol -> HLS.
+// O embed do vaiquecol é resolvido até o arquivo final (m3u8), com legenda quando existe.
+// Caminho rápido (economiza subrequests):
+//   séries: https://vaiquecol.com/embed2/{tmdb}-{temporada}-{episodio}
+//   filmes: https://vaiquecol.com/embed2/{imdb}
+// Fallback: descobre o embed na página do plenoflu (getOptions/getPlayer ou data-id do HTML).
+const POBREFLIX_VAIQUECOL_BASE = (process.env.POBREFLIX_VAIQUECOL_BASE || 'https://vaiquecol.com').replace(/\/$/, '');
+function plenofluSubtitles(html) {
+  const m = /playerjsSubtitle\s*=\s*["']([\s\S]*?)["']\s*;/.exec(String(html || ''));
+  if (!m) return [];
+  const raw = m[1].replace(/\\\//g, '/').replace(/\\"/g, '"');
+  const out = [];
+  const seen = new Set();
+  for (const part of raw.split(',')) {
+    const mm = /^\[([^\]]+)\](https?:\/\/\S+)/.exec(part.trim());
+    if (!mm) continue;
+    const url = mm[2].replace(/,$/, '');
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const f = /subtitle_([a-z]{2,3})\.vtt/i.exec(url);
+    out.push({ label: mm[1].trim(), lang: f ? f[1].toLowerCase() : '', url });
+  }
+  return out.sort((a, b) => Number(b.lang === 'por') - Number(a.lang === 'por'));
+}
+async function resolveVaiquecolEmbed(embedUrl, diag = {}, opts = {}) {
+  const maxHashes = Math.max(1, Number(opts.maxHashes || VAQUECOL_MAX_HASHES || 2));
+  const directTimeoutMs = Number(opts.directTimeoutMs || 8000);
+  const preferRelay = !!RELAY_URL;
+  const homeOrigin = (() => { try { return new URL(PLENOFLU_BASE).origin; } catch { return 'https://plenoflu.com'; } })();
+  let cookies = '';
+  const fetchEmbed = async (targetUrl, ref, forceRelayFlag) => {
+    const tracked = await rfetchTracked(targetUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': ref, ...(cookies ? { 'Cookie': cookies } : {}) } }, { directTimeoutMs, forceRelay: forceRelayFlag });
+    cookies = mergeCookies(cookies, extractCookieHeader(tracked.res));
+    return tracked;
+  };
+  let embedTracked = await fetchEmbed(embedUrl, `${homeOrigin}/`, preferRelay);
+  if (!embedTracked.res.ok && preferRelay) { cookies = ''; embedTracked = await fetchEmbed(embedUrl, `${homeOrigin}/`, false); }
+  diag.embed_via = embedTracked.via;
+  if (!embedTracked.res.ok) { diag.embed_status = embedTracked.res.status; return null; }
+  let embedHtml = await embedTracked.res.text();
+  let finalEmbedUrl = embedTracked.res.url && !embedTracked.res.url.startsWith(RELAY_URL || '___') ? embedTracked.res.url : embedUrl;
+  diag.embed_final_url = finalEmbedUrl;
+  const subtitles = plenofluSubtitles(embedHtml);
+  let { candidates, primarySource } = collectVaiquecolHashes(embedHtml, finalEmbedUrl);
+  if (!candidates.length) {
+    const iframeMatch = /<iframe[^>]+src=["']([^"']+)["']/i.exec(embedHtml);
+    if (iframeMatch?.[1]) {
+      const innerUrl = iframeMatch[1].startsWith('http') ? iframeMatch[1] : new URL(iframeMatch[1], finalEmbedUrl).toString();
+      diag.inner_iframe = innerUrl;
+      const innerTracked = await fetchEmbed(innerUrl, finalEmbedUrl, embedTracked.via === 'relay');
+      if (innerTracked.res.ok) {
+        embedHtml = await innerTracked.res.text();
+        finalEmbedUrl = innerTracked.res.url && !innerTracked.res.url.startsWith(RELAY_URL || '___') ? innerTracked.res.url : innerUrl;
+        const res2 = collectVaiquecolHashes(embedHtml, finalEmbedUrl);
+        candidates = res2.candidates;
+        primarySource = res2.primarySource;
+      }
+    }
+  }
+  diag.hash_source = primarySource;
+  diag.hex32_candidates = candidates;
+  if (!candidates.length) return null;
+  const hashList = candidates.slice(0, maxHashes);
+  const embedOrigin = new URL(finalEmbedUrl).origin;
+  const rAttempts = [finalEmbedUrl, `${embedOrigin}/`, '', `${homeOrigin}/`].filter((v, i, a) => a.indexOf(v) === i).slice(0, Math.max(1, VAQUECOL_MAX_REFS || 2));
+  let securedLink = null;
+  let videoSource = null;
+  let getVideoVia = null;
+  let lastPreview = '';
+  const tryGetVideo = async (useForceRelay) => {
+    for (const hash of hashList) {
+      const videoApi = `${embedOrigin}/player/index.php?data=${hash}&do=getVideo`;
+      for (const rVal of rAttempts) {
+        const vTracked = await rfetchTracked(videoApi, { method: 'POST', headers: { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': embedOrigin, 'Referer': finalEmbedUrl, 'X-Requested-With': 'XMLHttpRequest', ...(cookies ? { 'Cookie': cookies } : {}) }, body: `hash=${encodeURIComponent(hash)}&r=${encodeURIComponent(rVal)}` }, { directTimeoutMs, forceRelay: useForceRelay });
+        if (!vTracked.res.ok) { lastPreview = `http_${vTracked.res.status}(${vTracked.via})`; continue; }
+        const rawText = await vTracked.res.text();
+        let vData = null;
+        try { vData = JSON.parse(rawText); } catch {}
+        if (vData && (vData.securedLink || vData.videoSource)) {
+          securedLink = vData.securedLink || null;
+          videoSource = vData.videoSource || null;
+          getVideoVia = vTracked.via;
+          diag.hash = hash;
+          diag.r_used = rVal;
+          diag.getVideo_via = getVideoVia;
+          return true;
+        }
+        lastPreview = rawText.slice(0, 140);
+      }
+    }
+    return false;
+  };
+  let ok = await tryGetVideo(preferRelay);
+  if (!ok && preferRelay) ok = await tryGetVideo(false);
+  const masterUrl = securedLink || videoSource;
+  if (!ok || !masterUrl) { diag.getVideo_error = lastPreview || 'sem_securedLink'; return null; }
+  return { url: masterUrl, securedLink, videoSource, getVideoVia, subtitles, embedOrigin, referer: `${embedOrigin}/`, forceRelay: getVideoVia === 'relay' };
+}
+async function plenofluVaiquecolEmbed(pageUrl, isTv, diag = {}) {
+  const pageRes = await rfetch(pageUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': `${PLENOFLU_BASE}/` } }, { directTimeoutMs: 8000 });
+  diag.plenoflu_status = pageRes.status;
+  if (!pageRes.ok) return null;
+  const html = await pageRes.text();
+  const homeMatch = /HOME_URL\s*=\s*["'](https?:\/\/[^"']+)["']/.exec(html);
+  const homeUrl = (homeMatch ? homeMatch[1] : PLENOFLU_BASE).replace(/\/$/, '');
+  const homeOrigin = new URL(homeUrl).origin;
+  const token = (/TVSHOW_TOKEN\s*=\s*["']([^"']+)["']/.exec(html) || /player_token\s*:\s*["']([^"']+)["']/.exec(html) || [])[1] || '';
+  const episodeId = (/DIRECT_EPISODE_ID\s*=\s*["']?(\d+)/.exec(html) || [])[1] || null;
+  const items = plenofluPlayerItems(html);
+  const apiHeaders = { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': homeOrigin, 'Referer': pageUrl, 'X-Requested-With': 'XMLHttpRequest' };
+  const apiPost = async (body) => {
+    const r = await rfetch(`${homeUrl}/api`, { method: 'POST', headers: apiHeaders, body }, { directTimeoutMs: 7000 });
+    let data = null;
+    try { data = JSON.parse(await r.text()); } catch { /* resposta não-JSON */ }
+    return { status: r.status, ok: r.ok, data };
+  };
+  let options = [];
+  if (isTv && episodeId) {
+    const opt = await apiPost(`action=getOptions&contentid=${encodeURIComponent(episodeId)}${token ? `&player_token=${encodeURIComponent(token)}` : ''}`);
+    diag.getOptions_status = opt.status;
+    const list = opt.data?.data?.options || opt.data?.options || [];
+    if (opt.ok && Array.isArray(list) && list.length) {
+      options = list.map((o) => ({ id: String(o.ID || ''), audio: Number(o.type) === 2 ? 'legendado' : 'dublado', hint: typeof o.url === 'string' && /^https?:\/\//i.test(o.url) ? o.url : null }));
+    }
+  }
+  if (!options.length && items.length) options = items.map((it) => ({ ...it, hint: null }));
+  const vq = options.find((o) => /:vaiquecol\b/i.test(o.id)) || options.find((o) => /vaiquecol/i.test(o.id));
+  diag.vaiquecol_opt = vq ? vq.id : null;
+  if (!vq || !token) return null;
+  let raw = vq.hint || '';
+  const pr = await apiPost(`action=getPlayer&video_id=${encodeURIComponent(vq.id)}&player_token=${encodeURIComponent(token)}`);
+  diag.getPlayer_status = pr.status;
+  let val = pr.data?.data?.video_url || pr.data?.video_url || '';
+  if (typeof val === 'string' && val && !/^https?:\/\//i.test(val)) {
+    const b64 = val;
+    try { val = Buffer.from(b64, 'base64').toString('utf8').trim(); } catch { val = ''; }
+    if (!/^https?:\/\//i.test(val)) { try { val = atob(b64).trim(); } catch { val = ''; } }
+  }
+  if (/^https?:\/\//i.test(val)) raw = val;
+  if (!/^https?:\/\//i.test(raw)) return null;
+  return { embed_url: raw, audio: vq.audio || 'dublado' };
+}
 function plenofluPlayerItems(html) {
   const groups = [];
   for (const m of String(html).matchAll(/<div\b[^>]*class=["'][^"']*\bplayers_select_items\b[^"']*["'][^>]*>/gi)) {
@@ -1747,84 +1882,61 @@ function plenofluPlayerItems(html) {
   }
   return items;
 }
-function plenofluLabelFromId(id) {
-  const p = String(id || '').split(':').pop() || 'player';
-  return p.charAt(0).toUpperCase() + p.slice(1);
-}
 async function getPobreflixSources(imdb, tmdb, type, season, episode, diag = {}) {
   const isTv = type === 'tv' || type === 'series';
-  diag.base = PLENOFLU_BASE;
+  diag.base = POBREFLIX_VAIQUECOL_BASE;
   diag.tipo = isTv ? 'serie' : 'filme';
   if (isTv && !tmdb) { diag.status = 'sem_tmdb'; return []; }
   if (!isTv && !imdb && !tmdb) { diag.status = 'sem_id'; return []; }
   const s = Math.max(1, Number(season || 1) | 0);
   const e = Math.max(1, Number(episode || 1) | 0);
-  const pageUrl = isTv ? `${PLENOFLU_BASE}/tvshow/${tmdb}/${s}/${e}` : `${PLENOFLU_BASE}/movie/${imdb || tmdb}`;
-  diag.page_url = pageUrl;
-  try {
-    const pageRes = await rfetch(pageUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': `${PLENOFLU_BASE}/` } }, { directTimeoutMs: 8000 });
-    diag.page_status = pageRes.status;
-    if (!pageRes.ok) { diag.status = `pagina_${pageRes.status}`; return []; }
-    const html = await pageRes.text();
-    const homeMatch = /HOME_URL\s*=\s*["'](https?:\/\/[^"']+)["']/.exec(html);
-    const homeUrl = (homeMatch ? homeMatch[1] : PLENOFLU_BASE).replace(/\/$/, '');
-    const homeOrigin = new URL(homeUrl).origin;
-    const token = (/TVSHOW_TOKEN\s*=\s*["']([^"']+)["']/.exec(html) || /player_token\s*:\s*["']([^"']+)["']/.exec(html) || [])[1] || '';
-    const episodeId = (/DIRECT_EPISODE_ID\s*=\s*["']?(\d+)/.exec(html) || [])[1] || null;
-    const htmlItems = plenofluPlayerItems(html);
-    const apiHeaders = { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': homeOrigin, 'Referer': pageUrl, 'X-Requested-With': 'XMLHttpRequest' };
-    const apiPost = async (body) => {
-      const r = await rfetch(`${homeUrl}/api`, { method: 'POST', headers: apiHeaders, body }, { directTimeoutMs: 7000 });
-      let data = null;
-      try { const txt = await r.text(); data = JSON.parse(txt); } catch { /* resposta não-JSON */ }
-      return { status: r.status, ok: r.ok, data };
+  const directUrls = isTv
+    ? [`${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${s}-${e}`]
+    : (imdb ? [`${POBREFLIX_VAIQUECOL_BASE}/embed2/${imdb}`] : []);
+  diag.candidatos_diretos = directUrls;
+  const buildSource = (src, audio) => {
+    const isLeg = audio === 'legendado';
+    return {
+      name: `Pobreflix ${isTv ? `${s}x${e} ` : ''}Vaiquecol 1080p ${isLeg ? 'LEG' : 'DUB'} [HLS]`,
+      provider: 'Pobreflix',
+      url: src.url,
+      quality: '1080p',
+      dub: !isLeg,
+      kind: 'hls',
+      trusted: true,
+      referer: src.referer,
+      userAgent: BROWSER_UA,
+      forceRelay: src.forceRelay,
+      ...(src.subtitles?.length ? { subtitles: src.subtitles } : {}),
     };
-    let options = [];
-    if (isTv && episodeId) {
-      const opt = await apiPost(`action=getOptions&contentid=${encodeURIComponent(episodeId)}${token ? `&player_token=${encodeURIComponent(token)}` : ''}`);
-      diag.getOptions_status = opt.status;
-      const list = opt.data?.data?.options || opt.data?.options || [];
-      if (opt.ok && Array.isArray(list) && list.length) {
-        options = list.map((o) => ({ id: String(o.ID || ''), audio: Number(o.type) === 2 ? 'legendado' : 'dublado', hint: typeof o.url === 'string' && /^https?:\/\//i.test(o.url) ? o.url : null }));
-        diag.option_source = 'getOptions';
+  };
+  try {
+    for (const embedUrl of directUrls) {
+      diag.embed_url = embedUrl;
+      const src = await resolveVaiquecolEmbed(embedUrl, diag);
+      if (src) {
+        diag.origem_embed = 'direto';
+        diag.status = 'sucesso';
+        diag.total = 1;
+        return [buildSource(src, 'dublado')];
       }
     }
-    if (!options.length && htmlItems.length) {
-      options = htmlItems.map((it) => ({ ...it, hint: null }));
-      diag.option_source = 'html';
-    }
-    diag.options_encontradas = options.length;
-    if (!token) { diag.status = 'sem_token'; return []; }
-    if (!options.length) { diag.status = 'sem_opcoes'; return []; }
-    options = options.slice(0, POBREFLIX_MAX_PLAYERS);
-    const resolved = await Promise.all(options.map(async (o) => {
-      try {
-        const r = await apiPost(`action=getPlayer&video_id=${encodeURIComponent(o.id)}&player_token=${encodeURIComponent(token)}`);
-        let raw = r.data?.data?.video_url || r.data?.video_url || '';
-        if (typeof raw === 'string' && raw && !/^https?:\/\//i.test(raw)) {
-          const b64 = raw;
-          try { raw = Buffer.from(b64, 'base64').toString('utf8').trim(); } catch { raw = ''; }
-          if (!/^https?:\/\//i.test(raw)) { try { raw = atob(b64).trim(); } catch { raw = ''; } }
-        }
-        if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) raw = o.hint || '';
-        return { ...o, getPlayer_status: r.status, embed_url: /^https?:\/\//i.test(raw) ? raw : null };
-      } catch (err) {
-        return { ...o, embed_url: o.hint || '', error: String(err?.message || err).slice(0, 120) };
+    const pageUrl = isTv ? `${PLENOFLU_BASE}/tvshow/${tmdb}/${s}/${e}` : `${PLENOFLU_BASE}/movie/${imdb || tmdb}`;
+    diag.page_url = pageUrl;
+    const pl = await plenofluVaiquecolEmbed(pageUrl, isTv, diag);
+    if (pl?.embed_url) {
+      diag.embed_url = pl.embed_url;
+      diag.origem_embed = 'plenoflu';
+      const src = await resolveVaiquecolEmbed(pl.embed_url, diag);
+      if (src) {
+        diag.status = 'sucesso';
+        diag.total = 1;
+        return [buildSource(src, pl.audio || 'dublado')];
       }
-    }));
-    diag.players = resolved.map((r) => ({ id: r.id, audio: r.audio, status: r.getPlayer_status ?? null, embed: !!r.embed_url, ...(r.error ? { error: r.error } : {}) }));
-    const out = [];
-    const seen = new Set();
-    for (const r of resolved) {
-      if (!r.embed_url || seen.has(r.embed_url)) continue;
-      seen.add(r.embed_url);
-      const isLeg = r.audio === 'legendado';
-      const label = plenofluLabelFromId(r.id);
-      out.push({ name: `Pobreflix ${isTv ? `${s}x${e} ` : ''}${label} ${isLeg ? 'LEG' : 'DUB'}`, provider: 'Pobreflix', url: r.embed_url, quality: null, dub: !isLeg, kind: 'embed', noProxy: true });
     }
-    diag.total = out.length;
-    diag.status = out.length ? 'sucesso' : 'sem_embed';
-    return out;
+    diag.status = 'sem_hls';
+    diag.total = 0;
+    return [];
   } catch (err) {
     diag.status = 'erro';
     diag.error = String(err?.message || err).slice(0, 200);
