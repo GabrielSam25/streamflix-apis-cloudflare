@@ -78,7 +78,7 @@ const PROVIDER_DEADLINE_DEFAULTS = {
   oneplayer: 3000, painel: 3000, watchplay: 5000, saimo: 5000,
   redeflix: 8000, redecanais: 8000, dioney: 8000, x2k: 9000,
   nixplay: 9000, hypetv: 9000, novelas: 9000, brflix: 9000,
-  cineveo: 10000, veyra: 10000, vaiquecol: 12000, pobreflix: 12000, stremio: 12000,
+  cineveo: 10000, veyra: 10000, vaiquecol: 12000, pobreflix: 12000, famousfilme: 12000, stremio: 12000,
 };
 
 function parseDeadlineOverrides(raw) {
@@ -100,7 +100,7 @@ const SHORT_CACHE_TTL_MS = Number(process.env.SHORT_CACHE_TTL_MS || 45000);
 const CACHEABLE = new Set(['oneplayer', 'saimo', 'watchplay', 'painel', 'redeflix', 'redecanais', 'dioney', 'x2k', 'nixplay', 'hypetv']);
 
 const GROUPS = {
-  a: ['saimo', 'watchplay', 'painel'], b: ['redeflix', 'dioney'], c: ['vaiquecol', 'pobreflix'],
+  a: ['saimo', 'watchplay', 'painel'], b: ['redeflix', 'dioney'], c: ['vaiquecol', 'pobreflix', 'famousfilme'],
   d: ['cineveo', 'veyra'], e: ['novelas', 'brflix'], f: ['x2k', 'nixplay', 'hypetv'],
   g: ['stremio'], h: ['redecanais'],
 };
@@ -685,6 +685,100 @@ async function getRedeFlixSources(tmdb, type, season, episode, diag = {}) {
 // Legenda (quando a fonte tem): /sb.php?...&leg={índice da fonte} -> VTT.
 // O /api/resolve antigo foi desativado (410).
 const REDECANAIS_BASE = (process.env.REDECANAIS_BASE || 'https://redecanaisbr4.com').replace(/\/$/, '');
+// Qualidade real do MP4: lê o box tkhd (largura x altura) com Range, sem baixar o arquivo.
+const MP4_Q_HEIGHT = [[2160, '2160p'], [1440, '1440p'], [1080, '1080p'], [720, '720p'], [480, '480p'], [360, '360p'], [240, '240p']];
+const MP4_Q_WIDTH = [[3840, '2160p'], [2560, '1440p'], [1920, '1080p'], [1280, '720p'], [854, '480p'], [640, '360p'], [426, '240p']];
+function mp4QualityFromDims(w, h) {
+  // Cinema cortado (mais largo que 16:9): usa a largura como referência; senão, a altura.
+  const useWidth = h <= w && w / h > 16 / 9 + 0.02;
+  const steps = useWidth ? MP4_Q_WIDTH : MP4_Q_HEIGHT;
+  const basis = Math.round(useWidth ? w : h);
+  for (const [min, label] of steps) if (basis >= min) return label;
+  return `${basis}p`;
+}
+function mp4DimsFromBuffer(buf, base = 0) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const fourcc = (r) => String.fromCharCode(buf[r], buf[r + 1], buf[r + 2], buf[r + 3]);
+  const tracks = [];
+  const walk = (start, end, trak) => {
+    let off = start;
+    while (off + 8 <= end) {
+      const rel = off - base;
+      if (rel + 8 > buf.byteLength) break;
+      let size = dv.getUint32(rel);
+      const type = fourcc(rel + 4);
+      let hdr = 8;
+      if (size === 1) {
+        if (rel + 16 > buf.byteLength) break;
+        size = Number(dv.getBigUint64(rel + 8));
+        hdr = 16;
+      }
+      if (size === 0) size = end - off;
+      if (size < hdr) break;
+      const boxEnd = Math.min(off + size, end);
+      if (type === 'moov' || type === 'mdia') walk(off + hdr, boxEnd, trak);
+      else if (type === 'trak') { const t = { w: 0, h: 0, video: false }; tracks.push(t); walk(off + hdr, boxEnd, t); }
+      else if (trak && type === 'tkhd' && off + size <= end && rel + size <= buf.byteLength) {
+        const w = dv.getUint32(rel + size - 8) / 65536;
+        const h = dv.getUint32(rel + size - 4) / 65536;
+        if (w > 0 && h > 0) { trak.w = w; trak.h = h; }
+      } else if (trak && type === 'hdlr' && rel + 20 <= buf.byteLength) {
+        if (fourcc(rel + 16) === 'vide') trak.video = true;
+      }
+      off += size;
+    }
+  };
+  walk(base, base + buf.byteLength, null);
+  const sized = tracks.filter((t) => t.w > 0 && t.h > 0);
+  const pool = sized.filter((t) => t.video).length ? sized.filter((t) => t.video) : sized;
+  if (!pool.length) return null;
+  pool.sort((a, b) => b.w * b.h - a.w * a.h);
+  const { w, h } = pool[0];
+  return { width: Math.round(w), height: Math.round(h), quality: mp4QualityFromDims(w, h) };
+}
+async function readMp4Quality(url, headers, ms = 5000) {
+  const CHUNK = 131072;
+  const readRange = async (range) => {
+    const res = await rfetch(url, { redirect: 'follow', headers: { ...headers, Range: range } }, { directTimeoutMs: ms });
+    if (res.status !== 206) {
+      const len = Number(res.headers.get('content-length') || 0);
+      if (!res.ok || len > 512 * 1024) { await res.body?.cancel?.().catch(() => {}); return null; }
+    }
+    return { res, buf: new Uint8Array(await res.arrayBuffer()) };
+  };
+  let first = null;
+  try { first = await readRange(`bytes=0-${CHUNK - 1}`); } catch { first = null; }
+  if (!first) return null;
+  const d1 = mp4DimsFromBuffer(first.buf, 0);
+  if (d1) return d1;
+  const cr = first.res.headers.get('content-range') || '';
+  const total = Number((/\/(\d+)\s*$/.exec(cr) || [])[1] || 0);
+  // moov fora do começo (depois de um mdat grande): calcula o offset pelo tamanho do box anterior.
+  let moovOff = 0;
+  const dv = new DataView(first.buf.buffer, first.buf.byteOffset, first.buf.byteLength);
+  for (let off = 0; off + 8 <= first.buf.byteLength;) {
+    let size = dv.getUint32(off);
+    const type = String.fromCharCode(first.buf[off + 4], first.buf[off + 5], first.buf[off + 6], first.buf[off + 7]);
+    if (size === 1 && off + 16 <= first.buf.byteLength) size = Number(dv.getBigUint64(off + 8));
+    if (size < 8) break;
+    if (type === 'moov') { if (off + size > first.buf.byteLength) moovOff = off; break; }
+    if (off + size > first.buf.byteLength) { moovOff = off + size; break; }
+    off += size;
+  }
+  let range = '';
+  let base = 0;
+  if (moovOff > 0 && (!total || moovOff < total)) {
+    base = moovOff;
+    range = `bytes=${moovOff}-${Math.min(moovOff + CHUNK - 1, (total || moovOff + CHUNK) - 1)}`;
+  } else if (total > CHUNK) {
+    base = total - CHUNK;
+    range = `bytes=-${CHUNK}`;
+  } else return null;
+  try {
+    const second = await readRange(range);
+    return second ? mp4DimsFromBuffer(second.buf, base) : null;
+  } catch { return null; }
+}
 async function getRedeCanaisSources(tmdb, type, season, episode, diag = {}, proxyBase = '') {
   if (!tmdb) { diag.status = 'sem_tmdb'; return []; }
   diag.base = REDECANAIS_BASE;
@@ -703,9 +797,9 @@ async function getRedeCanaisSources(tmdb, type, season, episode, diag = {}, prox
       return [];
     }
     const base = (proxyBase || PROXY_BASE || '').replace(/\/$/, '');
-    const out = [];
-    data.fontes.forEach((f, idx) => {
-      if (!f || !f.url || !/^https?:\/\//i.test(f.url)) return;
+    const probeHeaders = { 'User-Agent': BROWSER_UA, Referer: sbUrl, Origin: REDECANAIS_BASE };
+    const list = await Promise.all(data.fontes.map(async (f, idx) => {
+      if (!f || !f.url || !/^https?:\/\//i.test(f.url)) return null;
       const isD = f.audio === 'dublado';
       const isLeg = f.audio === 'legendado';
       const tag = isD ? 'DUB' : isLeg ? 'LEG' : 'VR';
@@ -714,11 +808,15 @@ async function getRedeCanaisSources(tmdb, type, season, episode, diag = {}, prox
         const legUrl = `${sbUrl}&leg=${idx}`;
         subtitles.push({ label: f.legnom || 'Português', lang: f.leglng || 'pt', url: base ? `${base}/api/proxy?url=${encodeURIComponent(legUrl)}&ref=${encodeURIComponent(sbUrl)}` : legUrl });
       }
-      out.push({
-        name: `RedeCanais ${isTv ? `${s}x${e} ` : ''}MP4 ${tag}`,
+      let info = null;
+      try { info = await readMp4Quality(f.url, probeHeaders); } catch { info = null; }
+      const quality = info?.quality || null;
+      if (info) (diag.dimensoes ||= {})[`${isTv ? `${s}x${e} ` : ''}${tag}`] = `${info.width}x${info.height}`;
+      return {
+        name: `RedeCanais ${isTv ? `${s}x${e} ` : ''}MP4 ${quality ? `${quality} ` : ''}${tag}`,
         provider: 'RedeCanais',
         url: f.url,
-        quality: null,
+        quality,
         dub: isD,
         kind: 'video',
         trusted: true,
@@ -726,11 +824,13 @@ async function getRedeCanaisSources(tmdb, type, season, episode, diag = {}, prox
         origin: REDECANAIS_BASE,
         userAgent: BROWSER_UA,
         ...(subtitles.length ? { subtitles } : {}),
-      });
-    });
+      };
+    }));
+    const out = list.filter(Boolean);
     diag.status = out.length ? 'sucesso' : 'nao_encontrado';
     diag.total = out.length;
     diag.title = data.titulo || null;
+    diag.qualidade = out.map((o) => o.quality || '?').join(',');
     return out;
   } catch (err) {
     diag.status = 'erro';
@@ -1940,8 +2040,9 @@ async function getPobreflixSources(imdb, tmdb, type, season, episode, diag = {})
   if (!isTv && !imdb && !tmdb) { diag.status = 'sem_id'; return []; }
   const s = Math.max(1, Number(season || 1) | 0);
   const e = Math.max(1, Number(episode || 1) | 0);
+  // Séries: o plenoflu expõe a versão 1080p em /embed2/{tmdb}-{s}-{e}-1080p; se não existir, o embed devolve a página "Vídeo indisponível" (sem hash) e cai no padrão.
   const directUrls = isTv
-    ? [`${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${s}-${e}`]
+    ? [`${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${s}-${e}-1080p`, `${POBREFLIX_VAIQUECOL_BASE}/embed2/${tmdb}-${s}-${e}`]
     : (imdb ? [`${POBREFLIX_VAIQUECOL_BASE}/embed2/${imdb}`] : []);
   diag.candidatos_diretos = directUrls;
   const buildSource = (src, audio) => {
@@ -1987,6 +2088,160 @@ async function getPobreflixSources(imdb, tmdb, type, season, episode, diag = {})
     diag.status = 'sem_hls';
     diag.total = 0;
     return [];
+  } catch (err) {
+    diag.status = 'erro';
+    diag.error = String(err?.message || err).slice(0, 200);
+    return [];
+  }
+}
+
+// ============ FAMOUSFILME ============
+// famousfilme.com -> embed.embedplayer.site -> POST /stream -> embedplayer2.xyz/video/{id}
+// -> POST /player/index.php?data={id}&do=getVideo -> HLS (FirePlayer) com legenda.
+// Caminho direto (o famousfilme em si tem Cloudflare; não precisa raspá-lo):
+//   séries: https://embed.embedplayer.site/tv/{tmdb}/{temporada}/{episodio}/dub
+//   filmes: https://embed.embedplayer.site/{imdb}
+// No embedplayer.site cada servidor é um idS (muda a cada request); o /stream devolve
+// o iframe do embedplayer2, que entrega o master HLS no getVideo (mesma API do vaiquecol).
+const FAMOUSFILME_EMBED_BASE = (process.env.FAMOUSFILME_EMBED_BASE || 'https://embed.embedplayer.site').replace(/\/$/, '');
+const FAMOUSFILME_REFERER = 'https://famousfilme.com/';
+function famousfilmeEmbedItems(html) {
+  const src = String(html || '');
+  const groups = [];
+  for (const m of src.matchAll(/<div\b[^>]*class=["'][^"']*\bplayers_select_items\b[^"']*["'][^>]*>/gi)) {
+    const lang = /lang=["']([a-z]+)["']/i.exec(m[0])?.[1]?.toLowerCase() || '';
+    groups.push({ idx: m.index, audio: lang === 'leg' ? 'legendado' : (lang ? 'dublado' : null) });
+  }
+  const items = [];
+  const seen = new Set();
+  for (const m of src.matchAll(/<div\b[^>]*\bidS=["']([^"']+)["'][^>]*>/gi)) {
+    const idS = m[1];
+    if (seen.has(idS)) continue;
+    seen.add(idS);
+    const g = groups.filter((x) => x.idx < m.index).pop();
+    items.push({ idS, audio: g?.audio || null });
+  }
+  return items;
+}
+function hlsBestQuality(text) {
+  let maxH = 0;
+  for (const m of String(text || '').matchAll(/RESOLUTION=\d+x(\d+)/gi)) {
+    const h = Number(m[1]);
+    if (h > maxH) maxH = h;
+  }
+  return maxH ? `${maxH}p` : '';
+}
+function subtitleLang(label, url) {
+  const raw = `${label || ''} ${url || ''}`.toLowerCase();
+  if (/portug|\bpt\b|\bpor\b/.test(raw)) return 'pt';
+  if (/ingl|english|\ben\b|\beng\b/.test(raw)) return 'en';
+  if (/espanh|spanish|\bes\b|\bspa\b/.test(raw)) return 'es';
+  return '';
+}
+async function resolveFamousfilmeVideo(videoUrl, diag = {}) {
+  const origin = new URL(videoUrl).origin;
+  const videoId = videoUrl.split('?')[0].split('/').filter(Boolean).pop() || '';
+  if (!videoId) return null;
+  const pageTracked = await rfetchTracked(videoUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': `${FAMOUSFILME_EMBED_BASE}/` } }, { directTimeoutMs: 8000 });
+  if (!pageTracked.res.ok) { diag.page_status = pageTracked.res.status; return null; }
+  const html = await pageTracked.res.text();
+  if (!/<(?:!doctype|html)/i.test(html)) { diag.page_vazia = true; return null; }
+  const subtitles = plenofluSubtitles(html).filter((s) => /\.(vtt|srt|jpg)(\?|$)/i.test(s.url));
+  const gvTracked = await rfetchTracked(`${origin}/player/index.php?data=${encodeURIComponent(videoId)}&do=getVideo`, { method: 'POST', headers: { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': origin, 'Referer': videoUrl, 'X-Requested-With': 'XMLHttpRequest' }, body: `hash=${encodeURIComponent(videoId)}&r=${encodeURIComponent(videoUrl)}` }, { directTimeoutMs: 8000 });
+  if (!gvTracked.res.ok) { diag.getVideo_status = gvTracked.res.status; return null; }
+  let vData = null;
+  try { vData = JSON.parse(await gvTracked.res.text()); } catch { /* resposta não-JSON */ }
+  const masterCandidates = [vData?.securedLink, vData?.videoSource, vData?.videoUrl].filter((v, i, a) => typeof v === 'string' && /^https?:\/\//i.test(v) && a.indexOf(v) === i);
+  if (!masterCandidates.length) { diag.getVideo_sem_link = true; return null; }
+  let masterUrl = '';
+  let quality = '';
+  for (const candidate of masterCandidates) {
+    try {
+      const mTracked = await rfetchTracked(candidate, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Referer': `${origin}/` } }, { directTimeoutMs: 6000, forceRelay: gvTracked.via === 'relay' });
+      if (!mTracked.res.ok) { diag.master_status = mTracked.res.status; await mTracked.res.body?.cancel?.().catch(() => {}); continue; }
+      const mText = await mTracked.res.text();
+      if (!/#EXTM3U/i.test(mText)) { diag.master_sem_m3u8 = true; continue; }
+      masterUrl = candidate;
+      quality = hlsBestQuality(mText);
+      break;
+    } catch { /* tenta o próximo */ }
+  }
+  if (!masterUrl) return null;
+  if (quality) diag.qualidade = quality;
+  diag.referer = `${origin}/`;
+  return { url: masterUrl, quality, referer: `${origin}/`, subtitles, forceRelay: pageTracked.via === 'relay' || gvTracked.via === 'relay' };
+}
+async function getFamousFilmeSources(imdb, tmdb, type, season, episode, diag = {}, proxyBase = '') {
+  const isTv = type === 'tv' || type === 'series';
+  diag.base = FAMOUSFILME_EMBED_BASE;
+  diag.tipo = isTv ? 'serie' : 'filme';
+  const s = Math.max(1, Number(season || 1) | 0);
+  const e = Math.max(1, Number(episode || 1) | 0);
+  const id = isTv ? tmdb : (imdb || tmdb);
+  if (!id) { diag.status = isTv ? 'sem_tmdb' : 'sem_id'; return []; }
+  const embedUrl = isTv ? `${FAMOUSFILME_EMBED_BASE}/tv/${id}/${s}/${e}/dub` : `${FAMOUSFILME_EMBED_BASE}/${id}`;
+  diag.embed_url = embedUrl;
+  try {
+    const pageRes = await rfetch(embedUrl, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8', 'Referer': FAMOUSFILME_REFERER } }, { directTimeoutMs: 8000 });
+    diag.embed_status = pageRes.status;
+    if (!pageRes.ok) { diag.status = `embed_${pageRes.status}`; return []; }
+    const items = famousfilmeEmbedItems(await pageRes.text()).slice(0, 2);
+    diag.servidores = items.length;
+    if (!items.length) { diag.status = 'sem_servidor'; return []; }
+    const base = (proxyBase || PROXY_BASE || '').replace(/\/$/, '');
+    const out = [];
+    const seenUrls = new Set();
+    for (const it of items) {
+      let stTracked;
+      try {
+        stTracked = await rfetchTracked(`${FAMOUSFILME_EMBED_BASE}/stream`, { method: 'POST', headers: { 'User-Agent': BROWSER_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Accept': 'application/json, text/javascript, */*; q=0.01', 'Origin': FAMOUSFILME_EMBED_BASE, 'Referer': embedUrl, 'X-Requested-With': 'XMLHttpRequest' }, body: `idS=${encodeURIComponent(it.idS)}` }, { directTimeoutMs: 8000 });
+      } catch (err) {
+        if (/budget/i.test(String(err?.message || err))) break;
+        continue;
+      }
+      if (!stTracked.res.ok) continue;
+      let data = null;
+      try { data = JSON.parse(await stTracked.res.text()); } catch { /* resposta não-JSON */ }
+      const file = data?.resources?.sources?.[0]?.file || '';
+      if (!/^https?:\/\//i.test(file)) continue;
+      let src = null;
+      if (/\.m3u8(\?|$)|master\.txt/i.test(file)) {
+        let quality = '';
+        try {
+          const mq = await rfetch(file, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA, 'Referer': FAMOUSFILME_REFERER } }, { directTimeoutMs: 5000 });
+          if (mq.ok) quality = hlsBestQuality(await mq.text());
+          else await mq.body?.cancel?.().catch(() => {});
+        } catch { /* mantém qualidade vazia */ }
+        src = { url: file, quality, referer: FAMOUSFILME_REFERER, subtitles: [], forceRelay: stTracked.via === 'relay' };
+      } else {
+        src = await resolveFamousfilmeVideo(file, diag);
+      }
+      if (!src || seenUrls.has(src.url)) continue;
+      seenUrls.add(src.url);
+      const isLeg = it.audio === 'legendado';
+      const subtitles = (src.subtitles || []).map((sub) => ({
+        label: sub.label || 'Português',
+        lang: subtitleLang(sub.label, sub.url),
+        url: base ? `${base}/api/proxy?url=${encodeURIComponent(sub.url)}&ref=${encodeURIComponent(src.referer || '')}` : sub.url,
+      }));
+      out.push({
+        name: `FamousFilme ${isTv ? `${s}x${e} ` : ''}Embedplayer ${src.quality || 'HD'} ${isLeg ? 'LEG' : 'DUB'} [HLS]`,
+        provider: 'FamousFilme',
+        url: src.url,
+        quality: src.quality || 'HD',
+        dub: !isLeg,
+        kind: 'hls',
+        trusted: true,
+        referer: src.referer,
+        userAgent: BROWSER_UA,
+        forceRelay: !!src.forceRelay,
+        ...(subtitles.length ? { subtitles } : {}),
+      });
+    }
+    diag.status = out.length ? 'sucesso' : 'sem_hls';
+    diag.total = out.length;
+    if (out.length) diag.qualidade = out.map((o) => o.quality).join(',');
+    return out;
   } catch (err) {
     diag.status = 'erro';
     diag.error = String(err?.message || err).slice(0, 200);
@@ -2280,7 +2535,7 @@ async function handlerInner(req, res) {
     media.imdb = imdb || null;
     const proxyBase = getEffectiveProxyBase(req);
     const redeFlixDiag = {}, novelasDiag = {}, dioneyDiag = {}, watchDiag = {}, x2kDiag = {}, nixDiag = {}, hypeTvDiag = {};
-    const stremioDiag = {}, saimoDiag = {}, brflixDiag = {}, vaiquecolDiag = {}, pobreflixDiag = {}, cineveoDiag = {}, veyraDiag = {}, redecanaisDiag = {};
+    const stremioDiag = {}, saimoDiag = {}, brflixDiag = {}, vaiquecolDiag = {}, pobreflixDiag = {}, famousfilmeDiag = {}, cineveoDiag = {}, veyraDiag = {}, redecanaisDiag = {};
     const timings = {};
     const budget = () => Math.max(1500, GLOBAL_DEADLINE_MS - (Date.now() - t0));
     const deadlineOverride = Number(query.deadline) > 0 ? Number(query.deadline) : 0;
@@ -2296,6 +2551,7 @@ async function handlerInner(req, res) {
       dioney: async () => { const url = await getDioneyUrl(tmdb, type, season, episode, dioneyDiag); if (!url) return []; const hls = /\.m3u8(\?|$)|\/m3u8\/|\.txt(\?|$)/i.test(url); return [{ name: `Dioney 1080p DUB${hls ? ' [HLS]' : ''}`, provider: 'Dioney', url, quality: '1080p', dub: true, kind: hls ? 'hls' : 'video', trusted: true, noProxy: true }]; },
       vaiquecol: () => getVaiquecolSources(tmdb, type, season, episode, vaiquecolDiag),
       pobreflix: () => getPobreflixSources(imdb, tmdb, type, season, episode, pobreflixDiag),
+      famousfilme: () => getFamousFilmeSources(imdb, tmdb, type, season, episode, famousfilmeDiag, proxyBase),
       cineveo: () => getCineveoSources(media, season, episode, cineveoDiag),
       redecanais: () => getRedeCanaisSources(tmdb, type, season, episode, redecanaisDiag, proxyBase),
       veyra: () => getVeyraSources(tmdb, imdb, type, season, episode, query.veyra_token, veyraDiag),
@@ -2369,7 +2625,7 @@ async function handlerInner(req, res) {
       if (!timings[name]) timings[name] = { ms: null, status: 'running', count: 0 };
     }
 
-    const ORDER = ['veyra', 'vaiquecol', 'pobreflix', 'cineveo', 'redecanais', 'novelas', 'redeflix', 'dioney', 'watchplay', 'x2k', 'nixplay', 'hypetv', 'saimo', 'brflix', 'painel', 'oneplayer'];
+    const ORDER = ['veyra', 'vaiquecol', 'pobreflix', 'famousfilme', 'cineveo', 'redecanais', 'novelas', 'redeflix', 'dioney', 'watchplay', 'x2k', 'nixplay', 'hypetv', 'saimo', 'brflix', 'painel', 'oneplayer'];
     const directServers = [];
     for (const name of ORDER) {
       const list = byProvider[name];
@@ -2439,7 +2695,7 @@ async function handlerInner(req, res) {
         subrequests: subrequestDiag(),
         tmdb_key_source: tmdbKeyFromQuery ? 'query' : (process.env.TMDB_API_KEY ? 'env' : 'nenhuma'),
         redeflix: redeFlixDiag, novelasflix: novelasDiag, dioney: dioneyDiag,
-        native: { watchplay: watchDiag, x2k: x2kDiag, nixplay: nixDiag, hypetv: hypeTvDiag, saimo: saimoDiag, vaiquecol: vaiquecolDiag, pobreflix: pobreflixDiag, cineveo: cineveoDiag, veyra: veyraDiag, redecanais: redecanaisDiag },
+        native: { watchplay: watchDiag, x2k: x2kDiag, nixplay: nixDiag, hypetv: hypeTvDiag, saimo: saimoDiag, vaiquecol: vaiquecolDiag, pobreflix: pobreflixDiag, famousfilme: famousfilmeDiag, cineveo: cineveoDiag, veyra: veyraDiag, redecanais: redecanaisDiag },
         brflix: brflixDiag, stremio: stremioDiag,
       },
       servers: allServers, streams: allServers,
