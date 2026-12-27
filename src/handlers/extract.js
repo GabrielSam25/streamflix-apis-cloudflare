@@ -75,7 +75,7 @@ const PROVIDER_DEADLINE_MS = Number(process.env.PROVIDER_DEADLINE_MS || 12000);
 const GLOBAL_DEADLINE_MS = Number(process.env.GLOBAL_DEADLINE_MS || 15000);
 
 const PROVIDER_DEADLINE_DEFAULTS = {
-  oneplayer: 3000, painel: 3000, watchplay: 5000, saimo: 5000,
+  oneplayer: 3000, painel: 3000, watchplay: 5000, saimo: 5000, pobreflixofc: 8000,
   redeflix: 8000, redecanais: 8000, dioney: 8000, x2k: 9000,
   nixplay: 9000, hypetv: 9000, novelas: 9000, brflix: 9000,
   cineveo: 10000, veyra: 10000, vaiquecol: 12000, pobreflix: 12000, famousfilme: 12000, stremio: 12000,
@@ -97,10 +97,10 @@ const EARLY_DEFAULT_MS = Number(process.env.EARLY_DEFAULT_MS || 5000);
 const EARLY_SETTLE_MS = Number(process.env.EARLY_SETTLE_MS || 1500);
 
 const SHORT_CACHE_TTL_MS = Number(process.env.SHORT_CACHE_TTL_MS || 45000);
-const CACHEABLE = new Set(['oneplayer', 'saimo', 'watchplay', 'painel', 'redeflix', 'redecanais', 'dioney', 'x2k', 'nixplay', 'hypetv']);
+const CACHEABLE = new Set(['oneplayer', 'saimo', 'watchplay', 'painel', 'redeflix', 'redecanais', 'dioney', 'x2k', 'nixplay', 'hypetv', 'pobreflixofc']);
 
 const GROUPS = {
-  a: ['saimo', 'watchplay', 'painel'], b: ['redeflix', 'dioney'], c: ['vaiquecol', 'pobreflix', 'famousfilme'],
+  a: ['saimo', 'watchplay', 'painel'], b: ['redeflix', 'dioney'], c: ['vaiquecol', 'pobreflix', 'pobreflixofc', 'famousfilme'],
   d: ['cineveo', 'veyra'], e: ['novelas', 'brflix'], f: ['x2k', 'nixplay', 'hypetv'],
   g: ['stremio'], h: ['redecanais'],
 };
@@ -2095,6 +2095,81 @@ async function getPobreflixSources(imdb, tmdb, type, season, episode, diag = {})
   }
 }
 
+// ============ POBREFLIXOFC (XTRAM / REDEMUVI) ============
+// pobreflixofc.loan/xtream/resolve resolve por TMDB e devolve MP4 direto (CDN RedeMuvi, CORS *, Range OK):
+//   filmes: /xtream/resolve?type=movie&audio={dublado|legendado}&tmdbId={tmdb}
+//   séries: /xtream/resolve?type=show&audio={dublado|legendado}&tmdbId={tmdb}&season={s}&episode={e}
+// Resposta: { success, streamUrl, quality, qualities: { "4k": url, "1080": url, "720": url } }.
+const POBREFLIXOFC_BASE = (process.env.POBREFLIXOFC_BASE || 'https://pobreflixofc.loan').replace(/\/$/, '');
+const POBREFLIXOFC_QUALITIES = [['4k', '4K'], ['1080', '1080p'], ['720', '720p'], ['480', '480p'], ['360', '360p']];
+async function getPobreflixOfcSources(tmdb, type, season, episode, diag = {}) {
+  const isTv = type === 'tv' || type === 'series';
+  diag.base = POBREFLIXOFC_BASE;
+  diag.tipo = isTv ? 'serie' : 'filme';
+  if (!tmdb) { diag.status = 'sem_tmdb'; return []; }
+  const s = Math.max(1, Number(season || 1) | 0);
+  const e = Math.max(1, Number(episode || 1) | 0);
+  const call = async (audio) => {
+    const idQs = isTv
+      ? `type=show&audio=${audio}&tmdbId=${encodeURIComponent(tmdb)}&season=${s}&episode=${e}`
+      : `type=movie&audio=${audio}&tmdbId=${encodeURIComponent(tmdb)}`;
+    try {
+      const r = await rjson(`${POBREFLIXOFC_BASE}/xtream/resolve?${idQs}`, { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json, */*', Referer: `${POBREFLIXOFC_BASE}/` } }, 8000);
+      const d = r.data;
+      if (r.status !== 200 || !d || d.success !== true || !d.streamUrl) return { audio, status: r.status, error: d?.statusMessage || d?.message || null };
+      return { audio, data: d };
+    } catch (err) {
+      return { audio, status: 0, error: String(err?.message || err).slice(0, 120) };
+    }
+  };
+  try {
+    const results = await Promise.all(['dublado', 'legendado'].map(call));
+    const out = [];
+    const seen = new Set();
+    const detail = {};
+    for (const res of results) {
+      if (!res.data) { detail[res.audio] = res.error ? `erro_${res.status || 'rede'}: ${res.error}` : 'sem_fonte'; continue; }
+      const d = res.data;
+      const isLeg = res.audio === 'legendado';
+      const qmap = d.qualities && typeof d.qualities === 'object' ? d.qualities : {};
+      const entries = [];
+      for (const [key, label] of POBREFLIXOFC_QUALITIES) {
+        const u = qmap[key];
+        if (typeof u === 'string' && /^https?:\/\//i.test(u) && !seen.has(u)) { seen.add(u); entries.push([label, u]); }
+      }
+      if (typeof d.streamUrl === 'string' && /^https?:\/\//i.test(d.streamUrl) && !seen.has(d.streamUrl)) {
+        seen.add(d.streamUrl);
+        const qk = String(d.quality || '').toLowerCase();
+        const label = POBREFLIXOFC_QUALITIES.find(([k]) => k === qk)?.[1] || (qk ? `${qk}p` : 'HD');
+        entries.push([label, d.streamUrl]);
+      }
+      if (!entries.length) { detail[res.audio] = 'sem_url'; continue; }
+      detail[res.audio] = entries.map(([l]) => l).join(',');
+      for (const [label, u] of entries) {
+        out.push({
+          name: `PobreflixOFC ${isTv ? `${s}x${e} ` : ''}${label} ${isLeg ? 'LEG' : 'DUB'} [MP4]`,
+          provider: 'PobreflixOFC',
+          url: u,
+          quality: label,
+          dub: !isLeg,
+          kind: 'video',
+          trusted: true,
+          noProxy: true,
+        });
+      }
+    }
+    diag.audios = detail;
+    diag.status = out.length ? 'sucesso' : 'nao_encontrado';
+    diag.total = out.length;
+    if (out.length) diag.qualidade = [...new Set(out.map((o) => o.quality))].join(',');
+    return out;
+  } catch (err) {
+    diag.status = 'erro';
+    diag.error = String(err?.message || err).slice(0, 200);
+    return [];
+  }
+}
+
 // ============ FAMOUSFILME ============
 // famousfilme.com -> embed.embedplayer.site -> POST /stream -> embedplayer2.xyz/video/{id}
 // -> POST /player/index.php?data={id}&do=getVideo -> HLS (FirePlayer) com legenda.
@@ -2535,7 +2610,7 @@ async function handlerInner(req, res) {
     media.imdb = imdb || null;
     const proxyBase = getEffectiveProxyBase(req);
     const redeFlixDiag = {}, novelasDiag = {}, dioneyDiag = {}, watchDiag = {}, x2kDiag = {}, nixDiag = {}, hypeTvDiag = {};
-    const stremioDiag = {}, saimoDiag = {}, brflixDiag = {}, vaiquecolDiag = {}, pobreflixDiag = {}, famousfilmeDiag = {}, cineveoDiag = {}, veyraDiag = {}, redecanaisDiag = {};
+    const stremioDiag = {}, saimoDiag = {}, brflixDiag = {}, vaiquecolDiag = {}, pobreflixDiag = {}, pobreflixOfcDiag = {}, famousfilmeDiag = {}, cineveoDiag = {}, veyraDiag = {}, redecanaisDiag = {};
     const timings = {};
     const budget = () => Math.max(1500, GLOBAL_DEADLINE_MS - (Date.now() - t0));
     const deadlineOverride = Number(query.deadline) > 0 ? Number(query.deadline) : 0;
@@ -2551,6 +2626,7 @@ async function handlerInner(req, res) {
       dioney: async () => { const url = await getDioneyUrl(tmdb, type, season, episode, dioneyDiag); if (!url) return []; const hls = /\.m3u8(\?|$)|\/m3u8\/|\.txt(\?|$)/i.test(url); return [{ name: `Dioney 1080p DUB${hls ? ' [HLS]' : ''}`, provider: 'Dioney', url, quality: '1080p', dub: true, kind: hls ? 'hls' : 'video', trusted: true, noProxy: true }]; },
       vaiquecol: () => getVaiquecolSources(tmdb, type, season, episode, vaiquecolDiag),
       pobreflix: () => getPobreflixSources(imdb, tmdb, type, season, episode, pobreflixDiag),
+      pobreflixofc: () => getPobreflixOfcSources(tmdb, type, season, episode, pobreflixOfcDiag),
       famousfilme: () => getFamousFilmeSources(imdb, tmdb, type, season, episode, famousfilmeDiag, proxyBase),
       cineveo: () => getCineveoSources(media, season, episode, cineveoDiag),
       redecanais: () => getRedeCanaisSources(tmdb, type, season, episode, redecanaisDiag, proxyBase),
@@ -2625,7 +2701,7 @@ async function handlerInner(req, res) {
       if (!timings[name]) timings[name] = { ms: null, status: 'running', count: 0 };
     }
 
-    const ORDER = ['veyra', 'vaiquecol', 'pobreflix', 'famousfilme', 'cineveo', 'redecanais', 'novelas', 'redeflix', 'dioney', 'watchplay', 'x2k', 'nixplay', 'hypetv', 'saimo', 'brflix', 'painel', 'oneplayer'];
+    const ORDER = ['veyra', 'vaiquecol', 'pobreflix', 'pobreflixofc', 'famousfilme', 'cineveo', 'redecanais', 'novelas', 'redeflix', 'dioney', 'watchplay', 'x2k', 'nixplay', 'hypetv', 'saimo', 'brflix', 'painel', 'oneplayer'];
     const directServers = [];
     for (const name of ORDER) {
       const list = byProvider[name];
@@ -2695,7 +2771,7 @@ async function handlerInner(req, res) {
         subrequests: subrequestDiag(),
         tmdb_key_source: tmdbKeyFromQuery ? 'query' : (process.env.TMDB_API_KEY ? 'env' : 'nenhuma'),
         redeflix: redeFlixDiag, novelasflix: novelasDiag, dioney: dioneyDiag,
-        native: { watchplay: watchDiag, x2k: x2kDiag, nixplay: nixDiag, hypetv: hypeTvDiag, saimo: saimoDiag, vaiquecol: vaiquecolDiag, pobreflix: pobreflixDiag, famousfilme: famousfilmeDiag, cineveo: cineveoDiag, veyra: veyraDiag, redecanais: redecanaisDiag },
+        native: { watchplay: watchDiag, x2k: x2kDiag, nixplay: nixDiag, hypetv: hypeTvDiag, saimo: saimoDiag, vaiquecol: vaiquecolDiag, pobreflix: pobreflixDiag, pobreflixofc: pobreflixOfcDiag, famousfilme: famousfilmeDiag, cineveo: cineveoDiag, veyra: veyraDiag, redecanais: redecanaisDiag },
         brflix: brflixDiag, stremio: stremioDiag,
       },
       servers: allServers, streams: allServers,
