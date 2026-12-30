@@ -77,7 +77,10 @@ CREATE VIEW IF NOT EXISTS catalog_search AS
 let schemaReady = null;
 export function ensureSchema(db) {
   if (!schemaReady) {
-    schemaReady = db.exec(SCHEMA).catch((e) => { schemaReady = null; throw e; });
+    // db.exec do D1 não aceita statement multilinha; batch de prepares sim.
+    const stmts = SCHEMA.split(/;\s*\n/).map((x) => x.trim()).filter(Boolean);
+    schemaReady = db.batch(stmts.map((x) => db.prepare(x)))
+      .catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
 }
