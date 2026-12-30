@@ -6,7 +6,7 @@
 // manual, sync ou importação, vale a data real de entrada (first_seen_at).
 // Cache curto no edge (60s): o catálogo muda a cada ~15 min via cron.
 
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 15 };
 
@@ -21,11 +21,11 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
 
-  if (!process.env.DATABASE_URL) {
-    return json(res, 500, { ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return json(res, 500, { ok: false, error: 'D1 (binding DB) não configurado' });
   }
 
-  const sql = neon(process.env.DATABASE_URL);
+  const sql = getSql(req.db);
 
   const limit = Math.min(Math.max(Number(req.query?.limit || 60), 1), 200);
   const offset = Math.max(Number(req.query?.offset || 0), 0);
