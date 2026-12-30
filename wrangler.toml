@@ -31,11 +31,12 @@ FONTES_API_BASE = "https://streamflix-apis-cloudflare.samtestesoparaisso.workers
 # Definitivo seria o plano pago (US$ 5/mes, limite 1000); ai pode voltar a 4.
 PENDING_BATCH_SIZE = "1"
 
-# Cron: sync-tmdb a cada 6 horas (descoberta de estreia não espera o dia
-# seguinte); process-pending a cada 30 minutos (10 min acordava o Neon sem parar e estourou a cota gratis de 100 CU-h em 29/12).
+# Cron: sync-tmdb a cada 6 horas; process-pending a cada 10 minutos.
+# (Era 30 min na era Neon: 10 min acordava o banco e estourou a cota grátis
+# de 100 CU-h em 29/12/2026. No D1 não há custo de despertar.)
 # Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
 [triggers]
-crons = ["0 */6 * * *", "*/30 * * * *"]
+crons = ["0 */6 * * *", "*/10 * * * *"]
 
 # Service binding para o próprio Worker: o process-pending chama o extract
 # por aqui (env.SELF.fetch) em vez de fetch() na URL pública — cada chamada
@@ -44,3 +45,10 @@ crons = ["0 */6 * * *", "*/30 * * * *"]
 [[services]]
 binding = "SELF"
 service = "streamflix-apis-cloudflare"
+
+# Catálogo no Cloudflare D1 (grátis: 5 GB, 5M leituras/dia, 100k escritas/dia),
+# substituindo o Neon suspenso por cota. Sem database_id de propósito:
+# o deploy provisiona o banco pelo nome.
+[[d1_databases]]
+binding = "DB"
+database_name = "streamflix-catalogo"
