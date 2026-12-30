@@ -114,7 +114,7 @@ export default {
     const cron = event.cron || '';
     const jobs = [];
     if (cron === '0 */6 * * *') jobs.push('/api/sync-tmdb');
-    else if (cron === '*/10 * * * *') jobs.push('/api/process-pending');
+    else if (cron === '*/30 * * * *') jobs.push('/api/process-pending');
     else jobs.push('/api/sync-tmdb', '/api/process-pending');
 
     const run = (async () => {
