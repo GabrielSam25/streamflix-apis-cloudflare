@@ -12,7 +12,7 @@ export const config = { runtime: 'nodejs', maxDuration: 15 };
 
 function json(res, status, body) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=60');
+  res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=600, stale-while-revalidate=3600');
   return res.status(status).json(body);
 }
 
