@@ -18,6 +18,7 @@ import adminEnqueueHandler from './handlers/admin-enqueue.js';
 import adminPendingHandler from './handlers/admin-pending.js';
 import pushSubscribeHandler from './handlers/push-subscribe.js';
 import tmdbTipoHandler from './handlers/tmdb-tipo.js';
+import importNeonHandler from './handlers/import-neon.js';
 
 const ROUTES = {
   '/api/extract': extractHandler,
@@ -32,6 +33,7 @@ const ROUTES = {
   '/api/admin-pending': adminPendingHandler,
   '/api/push-subscribe': pushSubscribeHandler,
   '/api/tmdb-tipo': tmdbTipoHandler,
+  '/api/import-neon': importNeonHandler,
 };
 
 // Headers CORS do vercel.json original — garantidos em toda resposta /api/*
@@ -66,10 +68,11 @@ async function handleApi(request, env, ctx) {
   // sem isso ele chamaria a URL antiga da Vercel (ver o patch em
   // handlers/process-pending.js). Precedência: FONTES_API_BASE (essencial no
   // cron, que não tem origem de pedido) e, sem ela, a origem do pedido HTTP.
-  const extra =
-    handler === processPendingHandler || handler === adminPendingHandler
-      ? { fontesBase: env.FONTES_API_BASE || url.origin, selfFetch: env.SELF }
-      : {};
+  const extra = { db: env.DB };
+  if (handler === processPendingHandler || handler === adminPendingHandler) {
+    extra.fontesBase = env.FONTES_API_BASE || url.origin;
+    extra.selfFetch = env.SELF;
+  }
   const response = await invokeHandler(handler, request, env, ctx, extra);
   return withCors(response);
 }
@@ -113,8 +116,18 @@ export default {
   async scheduled(event, env, ctx) {
     const cron = event.cron || '';
     const jobs = [];
-    if (cron === '0 */6 * * *') jobs.push('/api/sync-tmdb');
-    else if (cron === '*/30 * * * *') jobs.push('/api/process-pending');
+    if (cron === '0 */6 * * *') jobs.push('/api/import-neon', '/api/sync-tmdb');
+    else if (cron === '*/10 * * * *') {
+      // Reconstrução pós-migração D1: catálogo ainda pequeno -> sync antes
+      // de processar, pra fila nunca ficar vazia esperando o ciclo de 6h.
+      let total = 0;
+      try {
+        const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM catalog_items').first();
+        total = r?.n || 0;
+      } catch { /* schema ainda não criado: trata como vazio */ }
+      if (total < 50) jobs.push('/api/import-neon', '/api/sync-tmdb');
+      jobs.push('/api/process-pending');
+    }
     else jobs.push('/api/sync-tmdb', '/api/process-pending');
 
     const run = (async () => {
