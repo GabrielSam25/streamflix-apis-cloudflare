@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 
 // Vercel: 'nodejs' é o runtime correto. A versão vem do package.json (engines).
 export const config = {
@@ -43,12 +43,12 @@ export default async function handler(req, res) {
   const limit = Math.min(Math.max(Number(req.query?.limit || 8), 1), 20);
 
   if (normalized.length < 2) return json(res, 200, { ok: true, results: [] });
-  if (!process.env.DATABASE_URL) {
-    return json(res, 500, { ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return json(res, 500, { ok: false, error: 'D1 (binding DB) não configurado' });
   }
 
   try {
-    const sql = neon(process.env.DATABASE_URL);
+    const sql = getSql(req.db);
     const pattern = `%${normalized}%`;
     const prefix = `${normalized}%`;
 
