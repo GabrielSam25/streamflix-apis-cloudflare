@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 15 };
 
@@ -40,8 +40,8 @@ export default async function handler(req, res) {
     return json(res, 405, { ok: false, error: 'Método não permitido' });
   }
 
-  if (!process.env.DATABASE_URL) {
-    return json(res, 500, { ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return json(res, 500, { ok: false, error: 'D1 (binding DB) não configurado' });
   }
 
   // Corpo JSON; query como fallback de conveniência
@@ -60,7 +60,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const sql = neon(process.env.DATABASE_URL);
+    const sql = getSql(req.db);
 
     // 1. Já está no catálogo? Não enfileira.
     const inCatalog = await sql`
