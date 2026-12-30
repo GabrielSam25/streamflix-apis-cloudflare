@@ -32,10 +32,10 @@ FONTES_API_BASE = "https://streamflix-apis-cloudflare.samtestesoparaisso.workers
 PENDING_BATCH_SIZE = "1"
 
 # Cron: sync-tmdb a cada 6 horas (descoberta de estreia não espera o dia
-# seguinte); process-pending a cada 10 minutos.
+# seguinte); process-pending a cada 30 minutos (10 min acordava o Neon sem parar e estourou a cota gratis de 100 CU-h em 29/12).
 # Os endpoints HTTP com ?secret= continuam funcionando — o trigger é adicional.
 [triggers]
-crons = ["0 */6 * * *", "*/10 * * * *"]
+crons = ["0 */6 * * *", "*/30 * * * *"]
 
 # Service binding para o próprio Worker: o process-pending chama o extract
 # por aqui (env.SELF.fetch) em vez de fetch() na URL pública — cada chamada
