@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 15 };
 
@@ -21,11 +21,11 @@ export default async function handler(req, res) {
     return json(res, 401, { ok: false, error: 'Não autorizado' });
   }
 
-  if (!process.env.DATABASE_URL) {
-    return json(res, 500, { ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return json(res, 500, { ok: false, error: 'D1 (binding DB) não configurado' });
   }
 
-  const sql = neon(process.env.DATABASE_URL);
+  const sql = getSql(req.db);
 
   // Filtros
   const limit = Math.min(Math.max(Number(req.query?.limit || 60), 1), 200);
