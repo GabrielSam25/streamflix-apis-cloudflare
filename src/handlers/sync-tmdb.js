@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 30 };
 
@@ -22,10 +22,10 @@ export default async function handler(req, res) {
   if (req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) {
     return res.status(401).json({ ok: false, error: 'Não autorizado' });
   }
-  if (!process.env.DATABASE_URL) {
-    return res.status(500).json({ ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return res.status(500).json({ ok: false, error: 'D1 (binding DB) não configurado' });
   }
-  const sql = neon(process.env.DATABASE_URL);
+  const sql = getSql(req.db);
   const tmdbKey = process.env.TMDB_API_KEY;
   if (!tmdbKey) {
     return res.status(500).json({ ok: false, error: 'TMDB_API_KEY não configurada' });
@@ -109,10 +109,10 @@ export default async function handler(req, res) {
 
   const idsFilmes = todos.filter((t) => t.media_type === 'movie').map((t) => t.tmdb_id);
   const idsSeries = todos.filter((t) => t.media_type === 'series').map((t) => t.tmdb_id);
-  const [exF, exS] = await Promise.all([
-    idsFilmes.length ? sql`SELECT tmdb_id FROM catalog_items WHERE media_type='movie' AND tmdb_id = ANY(${idsFilmes}::bigint[])` : [],
-    idsSeries.length ? sql`SELECT tmdb_id FROM catalog_items WHERE media_type='series' AND tmdb_id = ANY(${idsSeries}::bigint[])` : [],
-  ]);
+  const existentes = async (type, ids) => ids.length
+    ? sql.raw(`SELECT tmdb_id FROM catalog_items WHERE media_type=? AND tmdb_id IN (${ids.map(() => '?').join(',')})`, [type, ...ids])
+    : [];
+  const [exF, exS] = await Promise.all([existentes('movie', idsFilmes), existentes('series', idsSeries)]);
   const jaTenho = new Set([...exF.map((r) => `movie:${r.tmdb_id}`), ...exS.map((r) => `series:${r.tmdb_id}`)]);
   const faltantes = todos.filter((t) => !jaTenho.has(`${t.media_type}:${t.tmdb_id}`));
   if (!faltantes.length) {
@@ -120,28 +120,22 @@ export default async function handler(req, res) {
   }
 
   // Novo na fila entra JÁ elegível (last_try_at no passado, igual ao
-  // admin-enqueue) — sem isso dependia do default da coluna. Quem já estava
-  // na fila só ganha prioridade/popularidade novas, sem resetar o retry.
-  await sql`
-    INSERT INTO tmdb_pending (tmdb_id, media_type, title, year, last_try_at, tries, priority, popularity, release_date)
-    SELECT * FROM unnest(
-      ${faltantes.map((f) => f.tmdb_id)}::bigint[],
-      ${faltantes.map((f) => f.media_type)}::text[],
-      ${faltantes.map((f) => f.title)}::text[],
-      ${faltantes.map((f) => f.year)}::int[],
-      ${faltantes.map((f) => (f.release_date && f.release_date > hoje ? f.release_date : '2000-01-01'))}::timestamp[],
-      ${faltantes.map(() => 0)}::int[],
-      ${faltantes.map((f) => f.priority)}::int[],
-      ${faltantes.map((f) => f.popularity)}::real[],
-      ${faltantes.map((f) => f.release_date)}::date[]
-    )
-    ON CONFLICT (tmdb_id, media_type) DO UPDATE SET
-      priority = GREATEST(tmdb_pending.priority, EXCLUDED.priority),
-      popularity = EXCLUDED.popularity,
-      release_date = COALESCE(EXCLUDED.release_date, tmdb_pending.release_date),
-      title = COALESCE(tmdb_pending.title, EXCLUDED.title),
-      year = COALESCE(tmdb_pending.year, EXCLUDED.year)
-  `;
+  // admin-enqueue). Quem já estava na fila só ganha prioridade/popularidade
+  // novas, sem resetar o retry. Loop porque D1 não tem unnest.
+  for (const f of faltantes) {
+    await sql`
+      INSERT INTO tmdb_pending (tmdb_id, media_type, title, year, last_try_at, tries, priority, popularity, release_date)
+      VALUES (${f.tmdb_id}, ${f.media_type}, ${f.title}, ${f.year},
+              ${f.release_date && f.release_date > hoje ? f.release_date : '2000-01-01'}, 0,
+              ${f.priority}, ${f.popularity}, ${f.release_date})
+      ON CONFLICT (tmdb_id, media_type) DO UPDATE SET
+        priority = GREATEST(tmdb_pending.priority, EXCLUDED.priority),
+        popularity = EXCLUDED.popularity,
+        release_date = COALESCE(EXCLUDED.release_date, tmdb_pending.release_date),
+        title = COALESCE(tmdb_pending.title, EXCLUDED.title),
+        year = COALESCE(tmdb_pending.year, EXCLUDED.year)
+    `;
+  }
 
   return res.status(200).json({
     ok: true,
