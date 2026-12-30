@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 import { invokeHandler } from '../adapter.js';
 import extractHandler from './extract.js';
 
@@ -278,11 +278,11 @@ export default async function handler(req, res) {
   if (req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) {
     return res.status(401).json({ ok: false, error: 'Não autorizado' });
   }
-  if (!process.env.DATABASE_URL) {
-    return res.status(500).json({ ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return res.status(500).json({ ok: false, error: 'D1 (binding DB) não configurado' });
   }
 
-  const sql = neon(process.env.DATABASE_URL);
+  const sql = getSql(req.db);
   const t0 = Date.now();
   const resultados = [];
 
@@ -298,13 +298,13 @@ export default async function handler(req, res) {
   const pendentes = await sql`
     SELECT tmdb_id, media_type, title, year, tries, priority, release_date
     FROM tmdb_pending
-    WHERE last_try_at < NOW() - (CASE
+    WHERE last_try_at < datetime('now', '-' || (CASE
         WHEN tries <= 0 THEN 0
         WHEN tries = 1 THEN 2
         WHEN tries = 2 THEN 6
         WHEN tries = 3 THEN 12
         ELSE ${RETRY_HOURS}
-      END || ' hours')::interval
+      END) || ' hours')
     ORDER BY priority DESC, release_date DESC NULLS LAST,
              popularity DESC NULLS LAST, last_try_at ASC
     LIMIT ${BATCH_SIZE}
@@ -339,16 +339,14 @@ export default async function handler(req, res) {
       const det = await buscarDetalhesTmdb(item.tmdb_id, item.media_type);
       if (det?.release_date) marcados.push({ id: item.id, release_date: det.release_date, runtime_min: det.runtime || null });
     }
-    if (marcados.length) {
+    for (const m of marcados) {
       await sql`
-        UPDATE catalog_items i
-        SET metadata = i.metadata || jsonb_build_object('release_date', m.release_date, 'runtime_min', m.runtime_min)
-        FROM unnest(${marcados.map((m) => m.id)}::bigint[], ${marcados.map((m) => m.release_date)}::text[], ${marcados.map((m) => m.runtime_min)}::int[])
-          AS m(id, release_date, runtime_min)
-        WHERE i.id = m.id
+        UPDATE catalog_items
+        SET metadata = json_patch(COALESCE(metadata,'{}'), ${JSON.stringify({ release_date: m.release_date, runtime_min: m.runtime_min })})
+        WHERE id = ${m.id}
       `;
-      varredura = marcados.length;
     }
+    varredura = marcados.length;
   } catch (e) { console.error('varredura release_date:', e); }
 
   return res.status(200).json({
