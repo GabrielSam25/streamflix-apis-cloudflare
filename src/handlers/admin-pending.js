@@ -8,7 +8,7 @@
 //
 // Proteção: mesmo CRON_SECRET do admin-recent/admin-enqueue (Bearer ou ?secret=).
 
-import { neon } from '@neondatabase/serverless';
+import { getSql } from '../db.js';
 import { buscarFontes, processOnePending } from './process-pending.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 30 };
@@ -51,11 +51,11 @@ export default async function handler(req, res) {
   if (!authorized(req)) {
     return json(res, 401, { ok: false, error: 'Não autorizado' });
   }
-  if (!process.env.DATABASE_URL) {
-    return json(res, 500, { ok: false, error: 'DATABASE_URL não configurada' });
+  if (!req.db) {
+    return json(res, 500, { ok: false, error: 'D1 (binding DB) não configurado' });
   }
 
-  const sql = neon(process.env.DATABASE_URL);
+  const sql = getSql(req.db);
 
   // ── GET: lista a fila ──────────────────────────────────────────────
   if (req.method === 'GET') {
@@ -97,10 +97,10 @@ export default async function handler(req, res) {
       const resumo = await sql`
         SELECT
           COUNT(*)::int AS total,
-          COUNT(*) FILTER (WHERE last_try_at < NOW() - (${RETRY_HOURS} || ' hours')::interval)::int AS elegiveis,
-          COUNT(*) FILTER (WHERE last_try_at >= NOW() - (${RETRY_HOURS} || ' hours')::interval)::int AS aguardando,
-          COUNT(*) FILTER (WHERE media_type = 'movie')::int AS filmes,
-          COUNT(*) FILTER (WHERE media_type = 'series')::int AS series,
+          COALESCE(SUM(CASE WHEN last_try_at < NOW() - (${RETRY_HOURS} || ' hours')::interval THEN 1 ELSE 0 END),0)::int AS elegiveis,
+          COALESCE(SUM(CASE WHEN last_try_at >= NOW() - (${RETRY_HOURS} || ' hours')::interval THEN 1 ELSE 0 END),0)::int AS aguardando,
+          COALESCE(SUM(CASE WHEN media_type = 'movie' THEN 1 ELSE 0 END),0)::int AS filmes,
+          COALESCE(SUM(CASE WHEN media_type = 'series' THEN 1 ELSE 0 END),0)::int AS series,
           COALESCE(MAX(tries), 0)::int AS max_tentativas
         FROM tmdb_pending
       `;
