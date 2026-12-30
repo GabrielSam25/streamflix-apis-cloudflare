@@ -19,6 +19,7 @@ import adminPendingHandler from './handlers/admin-pending.js';
 import pushSubscribeHandler from './handlers/push-subscribe.js';
 import tmdbTipoHandler from './handlers/tmdb-tipo.js';
 import importNeonHandler from './handlers/import-neon.js';
+import catalogoStatusHandler from './handlers/catalogo-status.js';
 
 const ROUTES = {
   '/api/extract': extractHandler,
@@ -34,6 +35,7 @@ const ROUTES = {
   '/api/push-subscribe': pushSubscribeHandler,
   '/api/tmdb-tipo': tmdbTipoHandler,
   '/api/import-neon': importNeonHandler,
+  '/api/catalogo-status': catalogoStatusHandler,
 };
 
 // Headers CORS do vercel.json original — garantidos em toda resposta /api/*
