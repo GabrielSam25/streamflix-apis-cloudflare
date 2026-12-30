@@ -17,7 +17,7 @@ function normalize(value = '') {
 
 function json(res, status, body) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=20, stale-while-revalidate=120');
+  res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600');
   return res.status(status).json(body);
 }
 
